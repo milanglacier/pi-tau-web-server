@@ -525,7 +525,13 @@ function handleApiRoute(req: IncomingMessage, res: ServerResponse, urlPath: stri
     const subRoute = liveMatch[2];
     if (subRoute === 'snapshot' && req.method === 'GET') {
       const tail = parsed.searchParams.get('tail');
-      return compressedJson(req, res, 200, session.snapshot(tail ? { tail: Math.max(1, Number(tail) || 1) } : {}));
+      // An entry index means something only within the history it was read from.
+      const include = Number(parsed.searchParams.get('include') ?? NaN);
+      const sameHistory = Number(parsed.searchParams.get('epoch') ?? NaN) === session.historyEpoch;
+      return compressedJson(req, res, 200, session.snapshot(tail ? {
+        tail: Math.max(1, Number(tail) || 1),
+        ...(sameHistory && Number.isInteger(include) && include >= 0 ? { include } : {}),
+      } : {}));
     }
     if (subRoute === 'entries' && req.method === 'GET') {
       const end = Number(parsed.searchParams.get('end'));

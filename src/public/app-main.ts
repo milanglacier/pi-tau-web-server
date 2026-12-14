@@ -7,6 +7,7 @@ import { StateManager } from './state.js';
 import { MessageRenderer } from './message-renderer.js';
 import { ToolCardRenderer, type ToolCardState, type ToolExecution, type ToolResult } from './tool-card.js';
 import { BottomFollower } from './bottom-follow.js';
+import { findPositionElement, holdPosition, keepPositionsOf, loadPosition, readPosition, savePosition, type ReadingPosition } from './reading-position.js';
 import { attachCompletionList } from './completion-list.js';
 import { modelMeta, modelRef, normalizeModelList, searchModels } from './model-match.js';
 import { DialogHandler, type DialogRequest } from './dialogs.js';
@@ -407,6 +408,7 @@ wsClient.addEventListener('stateUpdate', (e: Event) => {
   const launcherVisible = launcherPanel.isVisible();
   hasReceivedInitialServerState = true;
   setLiveSessions(detail.liveSessions || []);
+  keepPositionsOf(liveSessions.map(session => session.id));
   if (!hasRestoredInitialLiveSession || (wasViewingLive && !launcherVisible)) {
     hasRestoredInitialLiveSession = true;
     restoreActiveLiveSession();
@@ -490,6 +492,7 @@ function setLiveSessions(sessions: LiveSession[]) {
 
 function handleLiveSessionClosed(closedId: string) {
   if (!closedId) return;
+  savePosition(closedId, null);
   liveSessions = liveSessions.filter(s => s.id !== closedId);
   messageQueue = messageQueue.filter(cmd => cmd.sessionId !== closedId);
   pendingExtensionUIRequests = pendingExtensionUIRequests.filter(req => req.sessionId !== closedId);
@@ -652,7 +655,8 @@ async function selectLiveSession(id: string) {
   if (!session) return;
   // Selecting the shown tab again reloads it from the server.
   const reload = id === activeLiveSessionId && viewingActiveSession;
-  if (!reload) parkActiveView();
+  if (reload) saveReadingPosition();
+  else parkActiveView();
   const parked = parkedViews.get(id);
   parkedViews.delete(id);
   suspendCurrentDialogForTabSwitch(id);
@@ -677,16 +681,24 @@ async function selectLiveSession(id: string) {
   retryStatusElement = null;
   state.reset();
   state.setStreaming(!!session.isStreaming);
-  clearConversation();
+  // A reload keeps the conversation on screen until the snapshot replaces it.
+  if (reload) activeViewReady = false;
+  else clearConversation();
   const requestedAtRevision = sessionStateRevisions.get(id) || 0;
+  const position = loadPosition(id);
   try {
-    const res = await fetch(`/api/live-sessions/${encodeURIComponent(id)}/snapshot?tail=${SNAPSHOT_TAIL_ENTRIES}`);
+    const params = new URLSearchParams({ tail: String(SNAPSHOT_TAIL_ENTRIES) });
+    if (position) {
+      params.set('include', String(position.entry));
+      params.set('epoch', String(position.epoch));
+    }
+    const res = await fetch(`/api/live-sessions/${encodeURIComponent(id)}/snapshot?${params}`);
     const data = await res.json();
     if (!res.ok || data.error) {
       handleLiveSessionClosed(id);
       throw new Error(data.error || 'Live session not found');
     }
-    applyLiveSessionSnapshot({ ...data, sessionId: id }, requestedAtRevision);
+    applyLiveSessionSnapshot({ ...data, sessionId: id }, requestedAtRevision, position);
   } catch (e) {
     messageRenderer.renderError((e instanceof Error ? e.message : '') || 'Failed to load live session snapshot');
     return;
@@ -1150,6 +1162,20 @@ function handleMessageUpdate(event: AppEvent) {
   if (typeof event.message === 'object') rememberToolDefinitions(event.message);
   const { assistantMessageEvent } = event;
   if (!assistantMessageEvent) return;
+
+  if (assistantMessageEvent.type !== 'thinking_delta' && assistantMessageEvent.type !== 'text_delta') return;
+
+  // A page that joins a reply in the middle has missed its earlier deltas.
+  // The update carries the reply so far, this delta included.
+  const message = event.message;
+  if (!currentStreamingElement && typeof message === 'object' && Array.isArray(message.content) && message.content.length > 0) {
+    currentStreamingElement = messageRenderer.renderAssistantMessage({ content: '' }, true);
+    currentStreamingThinking = getMessageThinking(message);
+    currentStreamingText = getMessageText(message);
+    if (currentStreamingThinking) messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
+    if (currentStreamingText) messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
+    return;
+  }
 
   if (assistantMessageEvent.type === 'thinking_delta') {
     if (!currentStreamingElement) {
@@ -2215,7 +2241,11 @@ async function switchSession(sessionFile: string | null | undefined, session: Si
 // Live-session snapshot sync
 // ═══════════════════════════════════════
 
-function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevision?: number) {
+/**
+ * Replace the shown conversation with a snapshot. With `position`, the view
+ * returns to that reading position instead of the bottom.
+ */
+function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevision?: number, position: ReadingPosition | null = null) {
   console.log('[LiveSession] Received state snapshot:', data.entries?.length, 'entries');
   const sessionId = data.sessionId || activeLiveSessionId;
   if (!sessionId || !liveSessions.some(session => session.id === sessionId)) return;
@@ -2268,8 +2298,11 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
   lastUsage = null;
 
   if (data.entries && data.entries.length > 0) {
-    const olderEntries = data.entriesStart && data.historyEpoch !== undefined ? data.entriesStart : 0;
-    renderSessionHistory(data.entries, olderEntries > 0 ? { sessionId, epoch: data.historyEpoch!, end: olderEntries } : null);
+    const start = data.entriesStart || 0;
+    const olderEntries = data.historyEpoch !== undefined ? start : 0;
+    renderSessionHistory(data.entries, start,
+      olderEntries > 0 ? { sessionId, epoch: data.historyEpoch!, end: olderEntries } : null,
+      position && position.epoch === data.historyEpoch ? position : null);
   } else {
     messageRenderer.renderWelcome();
   }
@@ -2278,6 +2311,7 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
   const runningCompaction = liveSessions.find(session => session.id === sessionId)?.compaction;
   if (runningCompaction) showRunningCompaction(runningCompaction.reason, runningCompaction.startedAt);
   activeViewReady = true;
+  shownHistoryEpoch = data.historyEpoch;
 
   updateContextPill();
   // A snapshot means the session's entries/leaf may have moved (e.g. another
@@ -2356,6 +2390,8 @@ function updateLiveSessionInputState() {
 // How many of the newest items are rendered synchronously before first paint;
 // everything older is prepended above in idle-scheduled chunks.
 const INITIAL_SYNC_ITEMS = 30;
+// How many items, from a reading position on, cover the screen.
+const LANDING_ITEMS = 12;
 const HISTORY_CHUNK_ITEMS = 50;
 // Opening a session downloads only its newest entries first, then older
 // entries in pages, so the first paint does not wait for the whole history.
@@ -2401,10 +2437,39 @@ function cancelHistoryRender() {
 // switches tabs: a snapshot was applied, and no reload is in flight.
 let activeViewReady = false;
 
+// The history that the shown conversation's entry indexes belong to. Unset
+// while no conversation built from a snapshot is shown.
+let shownHistoryEpoch: number | undefined;
+// Ends the hold on a reading position, while one is in progress.
+let endPositionHold: (() => void) | null = null;
+
+/**
+ * Remember where the reader is in the shown tab, so the view can return
+ * there after the conversation is built again. A reader at the bottom has no
+ * position to return to: they get the newest content.
+ */
+function saveReadingPosition() {
+  if (!viewingActiveSession || !activeLiveSessionId || shownHistoryEpoch === undefined || endPositionHold) return;
+  savePosition(activeLiveSessionId, bottomFollower.following ? null : readPosition(messagesContainer, shownHistoryEpoch));
+}
+
+let savePositionTimer: ReturnType<typeof setTimeout> | undefined;
+messagesContainer.addEventListener('scroll', () => {
+  clearTimeout(savePositionTimer);
+  savePositionTimer = setTimeout(saveReadingPosition, 150);
+}, { passive: true });
+// A phone can stop the page at any moment after it is hidden.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveReadingPosition();
+});
+window.addEventListener('pagehide', saveReadingPosition);
+
 // Tear down the conversation view as one unit. Clearing the tool-card map
 // alongside the DOM matters: a stale map would hand out detached cards to
 // later toolCallId lookups (expand/collapse, live tool results).
 function clearConversation() {
+  endPositionHold?.();
+  shownHistoryEpoch = undefined;
   cancelHistoryRender();
   resetCompactionRow();
   messageRenderer.clear();
@@ -2415,6 +2480,15 @@ function clearConversation() {
 }
 
 function renderHistoryItem(item: HistoryItem, target: ParentNode) {
+  const before = target.lastElementChild;
+  renderHistoryItemContent(item, target);
+  // A reading position names the entry its element came from.
+  for (let added = before ? before.nextElementSibling : target.firstElementChild; added; added = added.nextElementSibling) {
+    (added as HTMLElement).dataset.entry = String(item.entry);
+  }
+}
+
+function renderHistoryItemContent(item: HistoryItem, target: ParentNode) {
   if (item.kind === 'user') {
     messageRenderer.renderUserMessage({ content: item.content, images: item.images }, true, target);
   } else if (item.kind === 'assistant') {
@@ -2437,8 +2511,18 @@ function renderHistoryItem(item: HistoryItem, target: ParentNode) {
   }
 }
 
-function renderSessionHistory(entries: SessionHistoryEntry[], older: Pick<OlderHistory, 'sessionId' | 'epoch' | 'end'> | null = null) {
-  const { items, totalCost, lastInputTokens: builtInputTokens, contextTokensEstimated: builtEstimated, lastUsage: builtUsage } = buildHistoryItems(entries);
+/**
+ * Build the conversation from `entries`, which begin at `start` in the
+ * session's history. The view ends at the bottom, or at `position` when its
+ * entry is among them.
+ */
+function renderSessionHistory(
+  entries: SessionHistoryEntry[],
+  start: number,
+  older: Pick<OlderHistory, 'sessionId' | 'epoch' | 'end'> | null,
+  position: ReadingPosition | null,
+) {
+  const { items, totalCost, lastInputTokens: builtInputTokens, contextTokensEstimated: builtEstimated, lastUsage: builtUsage } = buildHistoryItems(entries, start);
   console.log(`[History] Rendering ${items.length} items from ${entries.length} entries`);
   rememberHistoryToolCalls(items);
 
@@ -2452,23 +2536,44 @@ function renderSessionHistory(entries: SessionHistoryEntry[], older: Pick<OlderH
   fetchContextWindow();
 
   // Render the newest items synchronously so the first paint shows what the
-  // user actually looks at — the bottom of the conversation.
-  const cursor = Math.max(0, items.length - INITIAL_SYNC_ITEMS);
+  // user actually looks at: the bottom of the conversation, or everything
+  // from the reading position on.
+  let cursor = Math.max(0, items.length - INITIAL_SYNC_ITEMS);
+  const positionItem = position ? items.findIndex(item => item.entry === position.entry) : -1;
+  if (positionItem >= 0) cursor = Math.min(cursor, positionItem);
   const tail = document.createDocumentFragment();
   for (const item of items.slice(cursor)) renderHistoryItem(item, tail);
   // Captured before insertion: after appendChild the fragment is empty.
   const topAnchor: ChildNode | null = tail.firstChild;
   messagesContainer.appendChild(tail);
 
-  // Jump to bottom instantly (no smooth scroll animation)
-  messagesContainer.style.scrollBehavior = 'auto';
-  requestAnimationFrame(() => {
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    // Restore smooth scrolling after a frame
-    requestAnimationFrame(() => {
-      messagesContainer.style.scrollBehavior = '';
+  const positionElement = position && positionItem >= 0 ? findPositionElement(messagesContainer, position) : null;
+  if (position && positionElement) {
+    // Lay out the items the view lands on at their real height at once. At
+    // their estimated height the position is past the end of the page, and
+    // the first paint would show another place.
+    const landing: HTMLElement[] = [];
+    for (let item: Element | null = positionElement; item && landing.length < LANDING_ITEMS; item = item.nextElementSibling) {
+      landing.push(item as HTMLElement);
+    }
+    for (const item of landing) item.style.contentVisibility = 'visible';
+    bottomFollower.hold();
+    endPositionHold = holdPosition(messagesContainer, positionElement, position.offset, () => {
+      endPositionHold = null;
+      for (const item of landing) item.style.contentVisibility = '';
+      bottomFollower.release();
     });
-  });
+  } else {
+    // Jump to bottom instantly (no smooth scroll animation)
+    messagesContainer.style.scrollBehavior = 'auto';
+    requestAnimationFrame(() => {
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      // Restore smooth scrolling after a frame
+      requestAnimationFrame(() => {
+        messagesContainer.style.scrollBehavior = '';
+      });
+    });
+  }
 
   if (cursor === 0 && !older) return;
   const fill: HistoryFill = {
@@ -2526,7 +2631,7 @@ async function loadOlderHistory(fill: HistoryFill, older: OlderHistory) {
     // Building items from all downloaded entries keeps each reply's error
     // state right when it depends on a later retry in the same turn.
     const entries = page.entries.concat(older.entries);
-    const built = buildHistoryItems(entries);
+    const built = buildHistoryItems(entries, page.start);
     const added = built.items.slice(0, built.items.length - older.itemCount);
     const addedCost = built.totalCost - older.cost;
     older.entries = entries;
@@ -2669,6 +2774,8 @@ const parkedViews = new Map<string, ParkedView>();
 function parkActiveView() {
   if (wsClient.ws?.readyState !== WebSocket.OPEN || !activeViewReady || !viewingActiveSession || !activeLiveSessionId) return;
   const sessionId = activeLiveSessionId;
+  // The kept view can be dropped before its tab is shown again.
+  saveReadingPosition();
   const fill = historyFill;
   cancelHistoryRender();
   const view: ParkedView = {

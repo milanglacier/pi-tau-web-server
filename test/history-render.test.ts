@@ -13,7 +13,7 @@ function msg(message: Record<string, unknown>): Entry {
 
 test('string user content becomes a user item', () => {
   const { items } = buildHistoryItems([msg({ role: 'user', content: 'hello' })]);
-  assert.deepEqual(items, [{ kind: 'user', content: 'hello', images: undefined }]);
+  assert.deepEqual(items, [{ entry: 0, kind: 'user', content: 'hello', images: undefined }]);
 });
 
 test('block user content joins text blocks and extracts images', () => {
@@ -270,7 +270,7 @@ test('a compaction entry becomes a divider with its summary at the point where i
     msg({ role: 'user', content: 'after' }),
   ]);
   assert.deepEqual(items.map((item: { kind: string }) => item.kind), ['user', 'compaction', 'user']);
-  assert.deepEqual(items[1], { kind: 'compaction', summary: 'What happened so far.', tokensBefore: 150000 });
+  assert.deepEqual(items[1], { entry: 1, kind: 'compaction', summary: 'What happened so far.', tokensBefore: 150000 });
 });
 
 test('the context count after a compaction is the estimate until a reply reports usage', () => {

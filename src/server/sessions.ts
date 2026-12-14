@@ -182,10 +182,12 @@ export class PiRpcSession {
   /**
    * The session's state and history. With `tail`, only the newest part of the
    * history is included, at least `tail` entries; `entriesStart` says where it
-   * begins, and the browser asks for the rest with `historyPage`.
+   * begins, and the browser asks for the rest with `historyPage`. With
+   * `include`, that part also reaches back to the entry at that index, so the
+   * browser can show the place its reader left.
    */
-  snapshot({ tail }: { tail?: number } = {}) {
-    const entriesStart = tail === undefined ? 0 : historySplitAt(this.entries, this.entries.length - tail);
+  snapshot({ tail, include = Infinity }: { tail?: number; include?: number } = {}) {
+    const entriesStart = tail === undefined ? 0 : historySplitAt(this.entries, Math.min(this.entries.length - tail, include));
     return {
       session: this.metadata(),
       pendingDialogs: this.dialogSnapshot(),
