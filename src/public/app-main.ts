@@ -32,7 +32,8 @@ type LiveSessionSnapshotData = {
   sessionFile?: string | null;
   session?: LiveSession;
   isStreaming?: boolean;
-  streamingReply?: { thinking: string; text: string; seq: number } | null;
+  streamingReply?: { thinking: string; text: string } | null;
+  eventSeq?: number;
   model?: ModelRecord | null;
   thinkingLevel?: string;
   entries?: SessionHistoryEntry[];
@@ -188,7 +189,10 @@ const launcherPanel = setupLauncherPanel({
 let currentStreamingElement: HTMLElement | null = null;
 let currentStreamingText = '';
 let currentStreamingThinking = '';
-let currentStreamingSeq = 0;
+let currentEventSeq = 0;
+// Events arriving for the active tab while its snapshot downloads. Any event
+// newer than the snapshot is replayed once the snapshot is applied.
+let loadingSnapshot: { sessionId: string; events: AppEvent[] } | null = null;
 // Queued messages wait until the conversation and its current status are restored.
 let applyingMissedEvents = false;
 // A failed assistant reply is kept here until the whole turn settles. Pi may
@@ -322,6 +326,7 @@ wsClient.addEventListener('disconnected', () => {
   // Any conversation may miss messages until the connection returns.
   // The shown conversation needs a fresh snapshot before it can be saved.
   parkedViews.clear();
+  loadingSnapshot = null;
   activeViewReady = false;
 });
 
@@ -378,6 +383,16 @@ wsClient.addEventListener('rpcEvent', (e: Event) => {
     if (sessionId !== activeLiveSessionId || !viewingActiveSession) {
       if (event.type === 'extension_ui_request') queueExtensionUIRequest(event, sessionId);
       bufferParkedEvent(sessionId, event);
+      return;
+    }
+    if (loadingSnapshot && loadingSnapshot.sessionId === sessionId) {
+      if (event.type === 'extension_ui_request') handleExtensionUIRequest(event, sessionId);
+      else loadingSnapshot.events.push(event);
+      if (session && (event.type === 'agent_start' || event.type === 'turn_start' || event.type === 'agent_settled' || event.type === 'compaction_start')) {
+        state.setStreaming(!!session.isStreaming);
+        showTypingIndicator(!!session.isStreaming);
+        updateUI();
+      }
       return;
     }
   }
@@ -469,7 +484,10 @@ wsClient.addEventListener('liveSessionSnapshot', (e: Event) => {
   // New entries replace the history a kept view was built from, for example
   // after a session tree navigation.
   if (detail.sessionId && detail.entries) parkedViews.delete(detail.sessionId);
-  if (!detail.sessionId || detail.sessionId === activeLiveSessionId) liveSessionLoadToken++;
+  if (!detail.sessionId || detail.sessionId === activeLiveSessionId) {
+    liveSessionLoadToken++;
+    loadingSnapshot = null;
+  }
   applyLiveSessionSnapshot(detail);
 });
 
@@ -522,7 +540,8 @@ function handleLiveSessionClosed(closedId: string) {
     currentStreamingElement = null;
     currentStreamingThinking = '';
     currentStreamingText = '';
-    currentStreamingSeq = 0;
+    currentEventSeq = 0;
+    if (loadingSnapshot?.sessionId === closedId) loadingSnapshot = null;
     pendingAssistantError = null;
     retryStatusElement = null;
     state.reset();
@@ -662,6 +681,7 @@ async function selectLiveSession(id: string) {
   const session = liveSessions.find(s => s.id === id);
   if (!session) return;
   const loadToken = ++liveSessionLoadToken;
+  loadingSnapshot = null;
   // Selecting the shown tab again reloads it from the server.
   const reload = id === activeLiveSessionId && viewingActiveSession;
   if (reload) saveReadingPosition();
@@ -686,7 +706,7 @@ async function selectLiveSession(id: string) {
   currentStreamingElement = null;
   currentStreamingThinking = '';
   currentStreamingText = '';
-  currentStreamingSeq = 0;
+  currentEventSeq = 0;
   pendingAssistantError = null;
   retryStatusElement = null;
   state.reset();
@@ -696,6 +716,8 @@ async function selectLiveSession(id: string) {
   else clearConversation();
   const requestedAtRevision = sessionStateRevisions.get(id) || 0;
   const position = loadPosition(id);
+  const pending = { sessionId: id, events: [] as AppEvent[] };
+  loadingSnapshot = pending;
   try {
     const params = new URLSearchParams({ tail: String(SNAPSHOT_TAIL_ENTRIES) });
     if (position) {
@@ -705,6 +727,7 @@ async function selectLiveSession(id: string) {
     const res = await fetch(`/api/live-sessions/${encodeURIComponent(id)}/snapshot?${params}`);
     const data = await res.json();
     if (loadToken !== liveSessionLoadToken || id !== activeLiveSessionId) return;
+    if (loadingSnapshot === pending) loadingSnapshot = null;
     if (!res.ok || data.error) {
       handleLiveSessionClosed(id);
       throw new Error(data.error || 'Live session not found');
@@ -716,7 +739,17 @@ async function selectLiveSession(id: string) {
       appliedPosition = loadPosition(id);
     }
     applyLiveSessionSnapshot({ ...data, sessionId: id }, requestedAtRevision, appliedPosition);
+    if (pending.events.length > 0) {
+      for (const event of pending.events) handleRPCEvent(event, id);
+      const live = liveSessions.find(s => s.id === id);
+      if (live) {
+        state.setStreaming(!!live.isStreaming);
+        showTypingIndicator(!!live.isStreaming);
+        updateUI();
+      }
+    }
   } catch (e) {
+    if (loadingSnapshot === pending) loadingSnapshot = null;
     if (loadToken !== liveSessionLoadToken || id !== activeLiveSessionId) return;
     messageRenderer.renderError((e instanceof Error ? e.message : '') || 'Failed to load live session snapshot');
     return;
@@ -927,6 +960,10 @@ function handleAutoRetryEnd(event: AppEvent) {
 }
 
 function handleRPCEvent(event: AppEvent, sessionId: string | null = null) {
+  if (typeof event.eventSeq === 'number') {
+    if (event.eventSeq <= currentEventSeq) return;
+    currentEventSeq = event.eventSeq;
+  }
   if (event.parentToolCallId !== undefined && (
     event.type === 'tool_execution_start' ||
     event.type === 'tool_execution_update' ||
@@ -1112,7 +1149,6 @@ function handleAgentSettled() {
   currentStreamingElement = null;
   currentStreamingThinking = '';
   currentStreamingText = '';
-  currentStreamingSeq = 0;
   updateUI();
 
   // Pi has finished its end hooks, compaction and queued continuations.
@@ -1184,11 +1220,6 @@ function handleMessageUpdate(event: AppEvent) {
   if (!assistantMessageEvent) return;
 
   if (assistantMessageEvent.type !== 'thinking_delta' && assistantMessageEvent.type !== 'text_delta') return;
-
-  if (typeof event.streamSeq === 'number') {
-    if (event.streamSeq <= currentStreamingSeq) return;
-    currentStreamingSeq = event.streamSeq;
-  }
 
   if (assistantMessageEvent.type === 'thinking_delta') {
     if (!currentStreamingElement) {
@@ -2187,7 +2218,8 @@ async function switchSession(sessionFile: string | null | undefined, session: Si
     currentStreamingElement = null;
     currentStreamingThinking = '';
     currentStreamingText = '';
-    currentStreamingSeq = 0;
+    currentEventSeq = 0;
+    loadingSnapshot = null;
     pendingAssistantError = null;
     retryStatusElement = null;
     dialogHandler.clearCurrentDialog();
@@ -2303,7 +2335,7 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
   currentStreamingElement = null;
   currentStreamingThinking = '';
   currentStreamingText = '';
-  currentStreamingSeq = 0;
+  currentEventSeq = typeof data.eventSeq === 'number' ? data.eventSeq : 0;
   clearConversation();
   retryStatusElement = null;
   sessionTotalCost = 0;
@@ -2326,7 +2358,6 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
     currentStreamingElement = messageRenderer.renderAssistantMessage({ content: '' }, true);
     currentStreamingThinking = data.streamingReply.thinking || '';
     currentStreamingText = data.streamingReply.text || '';
-    currentStreamingSeq = data.streamingReply.seq || 0;
     if (currentStreamingThinking) messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
     if (currentStreamingText) messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
   }
@@ -2769,7 +2800,7 @@ type ParkedView = {
   streamingElement: HTMLElement | null;
   streamingText: string;
   streamingThinking: string;
-  streamingSeq: number;
+  eventSeq: number;
   historyEpoch: number | undefined;
   pendingAssistantError: PendingAssistantError | null;
   retryStatusElement: HTMLElement | null;
@@ -2813,7 +2844,7 @@ function parkActiveView() {
     streamingElement: currentStreamingElement,
     streamingText: currentStreamingText,
     streamingThinking: currentStreamingThinking,
-    streamingSeq: currentStreamingSeq,
+    eventSeq: currentEventSeq,
     historyEpoch: shownHistoryEpoch,
     pendingAssistantError,
     retryStatusElement,
@@ -2837,7 +2868,7 @@ function parkActiveView() {
   currentStreamingElement = null;
   currentStreamingText = '';
   currentStreamingThinking = '';
-  currentStreamingSeq = 0;
+  currentEventSeq = 0;
   pendingAssistantError = null;
   retryStatusElement = null;
   activeViewReady = false;
@@ -2855,7 +2886,7 @@ function restoreParkedView(sessionId: string, view: ParkedView, session: LiveSes
   currentStreamingElement = view.streamingElement;
   currentStreamingText = view.streamingText;
   currentStreamingThinking = view.streamingThinking;
-  currentStreamingSeq = view.streamingSeq;
+  currentEventSeq = view.eventSeq;
   shownHistoryEpoch = view.historyEpoch;
   pendingAssistantError = view.pendingAssistantError;
   retryStatusElement = view.retryStatusElement;
@@ -2906,17 +2937,17 @@ function bufferParkedEvent(sessionId: string, event: AppEvent) {
   // These do not change the conversation. Dialogs and notifications reach a
   // hidden tab through other paths.
   if (event.type === 'extension_ui_request' || event.type === 'extension_error' || event.type === 'session_name') return;
+  if (typeof event.eventSeq === 'number' && event.eventSeq <= view.eventSeq) return;
   const events = view.events;
   if (event.type === 'message_update') {
     const update = event.assistantMessageEvent;
     // Other updates describe tool calls, which message_end repeats in full.
     if (update?.type !== 'text_delta' && update?.type !== 'thinking_delta') return;
-    if (typeof event.streamSeq === 'number' && event.streamSeq <= view.streamingSeq) return;
     const last = events[events.length - 1];
     if (last?.type === 'message_update' && last.assistantMessageEvent?.type === update.type) {
       events[events.length - 1] = {
         ...last,
-        ...(typeof event.streamSeq === 'number' ? { streamSeq: event.streamSeq } : {}),
+        ...(typeof event.eventSeq === 'number' ? { eventSeq: event.eventSeq } : {}),
         assistantMessageEvent: { ...last.assistantMessageEvent, delta: (last.assistantMessageEvent.delta || '') + (update.delta || '') },
       };
       return;

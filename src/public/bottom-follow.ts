@@ -103,6 +103,17 @@ export class BottomFollower {
     this.setFollowing(bottom - this.container.scrollTop <= AT_BOTTOM_DISTANCE);
   }
 
+  /**
+   * Call right after the reader opens a collapsible section inside the
+   * conversation. When the opened content pushes the bottom below the view,
+   * stop following so the height watcher keeps the opened section in place.
+   */
+  afterManualExpand() {
+    if (!this.isFollowing || this.held) return;
+    const bottom = this.container.scrollHeight - this.container.clientHeight;
+    if (bottom - this.container.scrollTop > AT_BOTTOM_DISTANCE) this.setFollowing(false);
+  }
+
   private onScroll() {
     if (this.held) return;
     const top = this.container.scrollTop;
@@ -168,6 +179,15 @@ export class BottomFollower {
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select'))) return;
       if (SCROLL_DOWN_KEYS.has(event.key) && !(event.key === ' ' && event.shiftKey)) scrollingDown();
     });
+    // Opening a native <details> block (such as a compaction summary) grows the
+    // item after the click's default action runs, before the next paint.
+    this.container.addEventListener('click', (event) => {
+      const summary = (event.target as Element | null)?.closest('summary');
+      const details = summary?.parentElement;
+      if (details instanceof HTMLDetailsElement && !details.open) {
+        queueMicrotask(() => this.afterManualExpand());
+      }
+    }, options);
     // A press on the container itself, rather than on a message, is a press
     // on its scrollbar.
     this.container.addEventListener('pointerdown', (event) => {

@@ -17,7 +17,7 @@ type PiMessage = { role?: string; content?: PiMessageContent; usage?: JsonRecord
 /** A compaction Pi is running right now. `startedAt` is a Unix time in milliseconds. */
 export type CompactionState = { reason: string; startedAt: number };
 /** An assistant reply still being streamed, with the thinking and text sent so far. */
-export type StreamingReply = { thinking: string; text: string; seq: number };
+export type StreamingReply = { thinking: string; text: string };
 type PiCompactionResult = { summary?: unknown; firstKeptEntryId?: unknown; tokensBefore?: unknown; estimatedTokensAfter?: unknown };
 type PiRpcPayload = {
   command?: string;
@@ -122,8 +122,8 @@ export class PiRpcSession {
   compaction: CompactionState | null = null;
   /** The assistant reply currently streaming, or null between replies. */
   streamingReply: StreamingReply | null = null;
-  /** Counts streamed thinking and text deltas in this session so clients can skip duplicates. */
-  private streamSeq = 0;
+  /** Counts broadcast events in this session so browsers can skip duplicates and replay events newer than a snapshot. */
+  private eventSeq = 0;
   /** Counts compaction_start events, so a compact command can tell whether Pi began compacting. */
   compactionRevision = 0;
   /** Pi's auto-compaction setting as last reported by this Pi process. */
@@ -201,6 +201,7 @@ export class PiRpcSession {
       entries: this.linkedEntries(entriesStart, this.entries.length),
       entriesStart,
       historyEpoch: this.historyEpoch,
+      eventSeq: this.eventSeq,
       model: this.model,
       thinkingLevel: this.thinkingLevel,
       isStreaming: this.isStreaming,
@@ -604,17 +605,14 @@ export class PiRpcSession {
     if ((type === 'message_start' || type === 'message_end') && event.message) {
       this.trackMessage(event.message, type);
     }
-    let forwarded = event;
     if (type === 'message_start' && event.message?.role === 'assistant') {
-      this.streamingReply = { thinking: '', text: '', seq: this.streamSeq };
+      this.streamingReply = { thinking: '', text: '' };
     } else if (type === 'message_update') {
       const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
       if (update && (update.type === 'thinking_delta' || update.type === 'text_delta') && typeof update.delta === 'string') {
-        if (!this.streamingReply) this.streamingReply = { thinking: '', text: '', seq: this.streamSeq };
+        if (!this.streamingReply) this.streamingReply = { thinking: '', text: '' };
         if (update.type === 'thinking_delta') this.streamingReply.thinking += update.delta;
         else this.streamingReply.text += update.delta;
-        this.streamingReply.seq = ++this.streamSeq;
-        forwarded = { ...event, streamSeq: this.streamingReply.seq };
       }
     }
     // NOTE: the assistant `message_end` event carries `event.message.model` as
@@ -627,7 +625,8 @@ export class PiRpcSession {
       if (event.message.usage) this.contextUsage = { ...(this.contextUsage || {}), usage: event.message.usage };
     }
 
-    this.manager.broadcast({ type: 'event', sessionId: this.id, event: forwarded });
+    const eventSeq = ++this.eventSeq;
+    this.manager.broadcast({ type: 'event', sessionId: this.id, event: { ...event, eventSeq } });
     this.manager.broadcastUpdated(this.id);
   }
 

@@ -117,13 +117,21 @@ export function loadPosition(sessionId: string): ReadingPosition | null {
   return storedPositions()[sessionId] ?? null;
 }
 
+function writePositions(positions: Record<string, ReadingPosition>) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(positions));
+  } catch {
+    // Reading positions are best effort and must not interrupt tab switching.
+  }
+}
+
 /** Save a tab's position, or forget it when `position` is null. */
 export function savePosition(sessionId: string, position: ReadingPosition | null) {
   const positions = storedPositions();
   if (position) positions[sessionId] = position;
   else if (sessionId in positions) delete positions[sessionId];
   else return;
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(positions));
+  writePositions(positions);
 }
 
 /** Forget the positions of tabs that are no longer open. */
@@ -132,5 +140,5 @@ export function keepPositionsOf(sessionIds: string[]) {
   const closed = Object.keys(positions).filter(id => !sessionIds.includes(id));
   if (closed.length === 0) return;
   for (const id of closed) delete positions[id];
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(positions));
+  writePositions(positions);
 }

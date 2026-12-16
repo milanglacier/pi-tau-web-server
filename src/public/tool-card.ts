@@ -631,6 +631,7 @@ export class ToolCardRenderer {
       const open = !card.querySelector('.tool-card-body.expanded');
       this.expansion.set(id, { ...this.choice(id), body: open });
       this.setBodyExpanded(card, open);
+      if (open) this.follower.afterManualExpand();
     };
     header.addEventListener('click', toggle);
     header.addEventListener('keydown', event => {
@@ -724,6 +725,7 @@ export class ToolCardRenderer {
         toggle.setAttribute('aria-expanded', String(open));
         current.list.hidden = !open;
         current.notice.hidden = !open || !current.notice.textContent;
+        if (open) this.follower.afterManualExpand();
       });
     }
 
@@ -773,6 +775,7 @@ export class ToolCardRenderer {
           toggle.setAttribute('aria-expanded', String(open));
           if (open) this.updateDetails(current);
           if (current.details) current.details.hidden = !open;
+          if (open) this.follower.afterManualExpand();
         });
       }
       row.call = call;

@@ -213,6 +213,160 @@ test('a reader who scrolled up in a conversation started in an empty tab keeps t
 
   await page.reload();
   await page.waitForSelector('#messages > .message');
-  await assertAtPosition(page, expected, 'after reloading an empty-started tab');
+  await assertAtPosition(page, expected, 'after reloading a tab that started empty');
+  await assertNoPageErrors(errors);
+});
+
+test('events that arrive while a delayed snapshot downloads are preserved, including reply completion', async (t: TestContext) => {
+  if (skipUnlessBrowser(t)) return;
+  const { page, errors, session } = await openNestedPage(t);
+  const usage = {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const sendEvent = (event: Record<string, unknown>) => session.handleEvent(event);
+  const sendTextDelta = (delta: string) => sendEvent({
+    type: 'message_update',
+    usage,
+    assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta },
+  });
+
+  // Hold the next snapshot response after the server generates it so WebSocket
+  // events arrive while the HTTP response is still in flight.
+  const holdNextSnapshot = () => {
+    let markFetched!: () => void;
+    let release!: () => void;
+    const fetched = new Promise<void>(resolve => { markFetched = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const pattern = `**/api/live-sessions/${session.id}/snapshot*`;
+    const install = page.route(pattern, async route => {
+      const response = await route.fetch();
+      markFetched();
+      await released;
+      await route.fulfill({ response });
+      await page.unroute(pattern);
+    });
+    return { install, fetched, release };
+  };
+
+  sendEvent({ type: 'agent_start' });
+  sendEvent({
+    type: 'message_start',
+    message: {
+      role: 'assistant', content: [], api: 'anthropic-messages', provider: 'anthropic',
+      model: 'claude-sonnet-4-5', usage, stopReason: 'stop', timestamp: Date.now(),
+    },
+  });
+  sendTextDelta('part-1 ');
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('part-1'));
+
+  // Delta arriving while the snapshot downloads must not be lost.
+  const firstHold = holdNextSnapshot();
+  await firstHold.install;
+  await markConversation(page);
+  dropConnections();
+  await firstHold.fetched;
+  sendTextDelta('part-2 ');
+  await page.waitForTimeout(80);
+  firstHold.release();
+  await waitForRebuild(page);
+  sendTextDelta('part-3 ');
+  await page.waitForFunction(() =>
+    document.querySelector('#messages > .message:last-of-type')?.textContent?.includes('part-1 part-2 part-3'));
+  assert.equal((await page.locator('#messages > .message').last().textContent())?.match(/part-2/g)?.length, 1);
+
+  // Reply completion arriving while the snapshot downloads must not be
+  // replaced by the older partial streaming reply.
+  const secondHold = holdNextSnapshot();
+  await secondHold.install;
+  await markConversation(page);
+  dropConnections();
+  await secondHold.fetched;
+  sendTextDelta('part-4');
+  sendEvent({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'part-1 part-2 part-3 part-4' }],
+      api: 'anthropic-messages',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      usage,
+      stopReason: 'stop',
+      timestamp: Date.now(),
+    },
+  });
+  sendEvent({ type: 'agent_settled' });
+  await page.waitForTimeout(80);
+  secondHold.release();
+  await waitForRebuild(page);
+
+  await page.waitForFunction(() => {
+    const last = document.querySelector('#messages > .message:last-of-type');
+    return last?.textContent?.includes('part-1 part-2 part-3 part-4')
+      && !last.querySelector('.message-content.streaming');
+  });
+  assert.equal(await page.locator('#typing-indicator.hidden').count(), 1);
+  await assertNoPageErrors(errors);
+});
+
+test('expanding a tool card or thinking block while at the bottom keeps it in view', async (t: TestContext) => {
+  if (skipUnlessBrowser(t)) return;
+  const entries: Array<Record<string, unknown>> = [
+    { type: 'session', id: 'manual-expand', timestamp: '2026-01-04T00:00:00.000Z', cwd: os.tmpdir() },
+  ];
+  for (let i = 0; i < 6; i++) {
+    entries.push({ type: 'message', message: { role: 'user', content: `expand-user-${i}` } });
+    const body = Array.from({ length: 6 }, (_, p) => `expand-asst-${i} paragraph ${p}. `.repeat(8)).join('\n\n');
+    entries.push({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: body }] } });
+  }
+  const longOutput = Array.from({ length: 80 }, (_, line) => `tool output line ${line}`).join('\n');
+  const longThinking = Array.from({ length: 40 }, (_, line) => `thinking line ${line}`).join('\n');
+  entries.push(
+    { type: 'message', message: { role: 'user', content: 'run the check' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call_expand_1', name: 'bash', arguments: { command: 'npm test' } }] } },
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'call_expand_1', toolName: 'bash', content: [{ type: 'text', text: longOutput }], isError: false } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'thinking', thinking: longThinking }, { type: 'text', text: 'All checks passed.' }] } },
+  );
+  const file = writeSession('manual-expand.jsonl', entries);
+  const { page, errors } = await openPage(t);
+  await page.click(sessionItemSelector(file));
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('All checks passed.'));
+  await page.waitForTimeout(200);
+  assert.ok(await distanceFromBottom(page) <= 1, 'should start at the bottom');
+
+  const headerTop = () => page.evaluate(() => {
+    const container = document.getElementById('messages')!.getBoundingClientRect().top;
+    const header = document.querySelector('.tool-card-header')!.getBoundingClientRect().top;
+    return Math.round(header - container);
+  });
+  const beforeHeaderTop = await headerTop();
+  assert.ok(beforeHeaderTop >= 0, 'tool card header should be visible before expanding');
+  await page.locator('.tool-card-header').click();
+  await page.waitForTimeout(150);
+  const afterHeaderTop = await headerTop();
+  assert.ok(Math.abs(afterHeaderTop - beforeHeaderTop) <= 2,
+    `expanding the tool card moved its header from ${beforeHeaderTop} to ${afterHeaderTop}`);
+  assert.equal(await page.locator('#scroll-bottom-btn:not(.hidden)').count(), 1);
+
+  // Return to the bottom, then open the final reply's collapsed thinking block.
+  await page.locator('#scroll-bottom-btn').click();
+  await page.waitForFunction(() => {
+    const el = document.getElementById('messages')!;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
+  });
+  const thinkingTop = () => page.evaluate(() => {
+    const container = document.getElementById('messages')!.getBoundingClientRect().top;
+    const toggle = document.querySelector('.thinking-toggle')!.getBoundingClientRect().top;
+    return Math.round(toggle - container);
+  });
+  const beforeThinkingTop = await thinkingTop();
+  assert.ok(beforeThinkingTop >= 0, 'thinking toggle should be visible before expanding');
+  await page.locator('.thinking-toggle').click();
+  await page.waitForTimeout(150);
+  const afterThinkingTop = await thinkingTop();
+  assert.ok(Math.abs(afterThinkingTop - beforeThinkingTop) <= 2,
+    `expanding the thinking block moved its toggle from ${beforeThinkingTop} to ${afterThinkingTop}`);
+  assert.equal(await page.locator('#scroll-bottom-btn:not(.hidden)').count(), 1);
   await assertNoPageErrors(errors);
 });
