@@ -10,7 +10,7 @@ import { BottomFollower } from './bottom-follow.js';
 import { findPositionElement, holdPosition, keepPositionsOf, loadPosition, readPosition, savePosition, type ReadingPosition } from './reading-position.js';
 import { attachCompletionList } from './completion-list.js';
 import { modelMeta, modelRef, normalizeModelList, searchModels } from './model-match.js';
-import { DialogHandler, type DialogRequest } from './dialogs.js';
+import { DialogCards, isDialogMethod, type DialogRequest } from './dialogs.js';
 import { SessionSidebar, type SidebarProject, type SidebarSession } from './session-sidebar.js';
 import { themes, applyTheme, getCurrentTheme } from './themes.js';
 import { setupLauncherPanel } from './launcher-panel.js';
@@ -61,15 +61,21 @@ const state = new StateManager();
 const bottomFollower = new BottomFollower(document.getElementById('messages')!);
 const messageRenderer = new MessageRenderer(document.getElementById('messages')!, bottomFollower);
 const toolCardRenderer = new ToolCardRenderer(document.getElementById('messages')!, bottomFollower);
-const dialogHandler = new DialogHandler(document.getElementById('dialog-container')!, {
-  async send(command) {
-    const response = await fetch('/api/rpc', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(command),
-    });
-    const data = await response.json();
-    if (!response.ok || !data.success) throw new Error(data.error || 'Could not send response. Please retry.');
+const dialogCards = new DialogCards({
+  container: document.getElementById('messages')!,
+  jumpBar: document.getElementById('dialog-jump') as HTMLButtonElement,
+  inputArea: document.querySelector<HTMLElement>('.input-area')!,
+  follower: bottomFollower,
+  transport: {
+    async send(command) {
+      const response = await fetch('/api/rpc', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(command),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || 'Could not send response. Please retry.');
+    },
   },
-}, () => activeLiveSessionId);
+});
 
 // Session sidebar
 const sidebar = new SessionSidebar(
@@ -251,7 +257,6 @@ const compactRequests = new Set<string>();
 const compactionStarts = new Map<string, number>();
 // WebSocket prompts by command id, so a rejection can be shown in its tab.
 const sentPrompts = new Map<string, string>();
-dialogHandler.onIdle = () => processQueuedExtensionUIRequest();
 
 // ═══════════════════════════════════════
 // Focus tracking for tab title notifications
@@ -294,6 +299,13 @@ bottomFollower.onChange((following) => {
 });
 
 scrollBottomBtn.addEventListener('click', scrollToBottom);
+
+// The scroll button would cover the buttons of a card stuck above the
+// composer. While a card waits, the cards are the end of the conversation,
+// and the jump bar takes the reader there.
+dialogCards.onPendingChange = (pending) => {
+  scrollBottomBtn.classList.toggle('dialog-pending', pending);
+};
 
 function scrollToBottom() {
   bottomFollower.setFollowing(true);
@@ -435,6 +447,7 @@ wsClient.addEventListener('stateUpdate', (e: Event) => {
       activeLiveSessionFile = null;
       sidebar.clearActive();
       localStorage.removeItem('tau-active-live-session-id');
+      renderDialogCards();
       renderQueuedMessages();
       renderLiveTabs();
     }
@@ -526,10 +539,7 @@ function handleLiveSessionClosed(closedId: string) {
   compactRequests.delete(closedId);
   compactionStarts.delete(closedId);
   parkedViews.delete(closedId);
-  if (dialogHandler.currentRequest?.sessionId === closedId) {
-    dialogHandler.clearCurrentDialog();
-    processQueuedExtensionUIRequest();
-  }
+  renderDialogCards();
   renderQueuedMessages();
   if (activeLiveSessionId === closedId) {
     const wasViewingActive = viewingActiveSession;
@@ -667,6 +677,7 @@ function restoreActiveLiveSession() {
     sidebar.clearActive();
     localStorage.removeItem('tau-active-live-session-id');
     state.reset();
+    renderDialogCards();
     renderQueuedMessages();
     renderLiveTabs();
     updateLiveSessionInputState();
@@ -688,11 +699,11 @@ async function selectLiveSession(id: string) {
   else parkActiveView();
   const parked = parkedViews.get(id);
   parkedViews.delete(id);
-  suspendCurrentDialogForTabSwitch(id);
   launcherPanel.hide();
   activeLiveSessionId = id;
   localStorage.setItem('tau-active-live-session-id', id);
   viewingActiveSession = true;
+  renderDialogCards();
   renderLiveTabs();
   renderQueuedMessages();
   applyActiveSessionMetadata(session);
@@ -1358,11 +1369,8 @@ function reconcileInteractionState(next: InteractionState) {
   // an older snapshot must never recreate a request another client answered.
   if (current && next.interactionRevision <= current.interactionRevision) return;
   interactionStates.set(next.sessionId, next);
-  const visible = dialogHandler.currentRequest;
-  if (visible?.sessionId === next.sessionId && !next.pendingDialogs.some(request => request.id === visible.id)) {
-    // Server resolution is not a user cancellation; never send another reply.
-    dialogHandler.clearCurrentDialog();
-  }
+  // A request the server resolved loses its card without a reply. That
+  // resolution is not a user cancellation.
   processQueuedExtensionUIRequest(next.sessionId);
   renderLiveTabs();
 }
@@ -1381,38 +1389,26 @@ function processQueuedExtensionUIRequest(sessionId = activeLiveSessionId) {
   const notifications = pendingExtensionUIRequests.filter(request => request.sessionId === sessionId);
   pendingExtensionUIRequests = pendingExtensionUIRequests.filter(request => request.sessionId !== sessionId);
   for (const { event } of notifications) handleExtensionUIRequest(event, sessionId);
-  if (dialogHandler.currentRequest) return;
-  const request = interactionStates.get(sessionId)?.pendingDialogs.find(request => request.expiresAt === undefined || request.expiresAt > Date.now());
-  if (request) handleExtensionUIRequest(request, sessionId);
+  renderDialogCards();
 }
 
-function suspendCurrentDialogForTabSwitch(nextSessionId: string) {
-  const current = dialogHandler.currentRequest;
-  if (!current?.sessionId || current.sessionId === nextSessionId) return;
-  // The request remains in its session's registry, including its deadline.
-  dialogHandler.clearCurrentDialog();
+/**
+ * Show the pending requests of the shown tab as cards at the end of its
+ * conversation. A request of a hidden tab stays in its registry, including
+ * its deadline, and comes back when the tab is shown.
+ */
+function renderDialogCards() {
+  const sessionId = viewingActiveSession ? activeLiveSessionId : null;
+  dialogCards.show(sessionId, sessionId ? interactionStates.get(sessionId)?.pendingDialogs ?? [] : []);
 }
 
 function handleExtensionUIRequest(event: AppEvent, sessionId: string | null = null) {
-  const request = (sessionId ? { ...event, sessionId } : event) as DialogRequest;
-  switch (event.method) {
-    case 'select':
-      dialogHandler.showSelect(request);
-      break;
-    case 'confirm':
-      dialogHandler.showConfirm(request);
-      break;
-    case 'input':
-      dialogHandler.showInput(request);
-      break;
-    case 'editor':
-      dialogHandler.showEditor(request);
-      break;
-    case 'notify':
-      dialogHandler.showNotification(request);
-      break;
-    default:
-      console.warn('[App] Unknown extension UI method:', event.method);
+  if (event.method === 'notify') {
+    dialogCards.showNotification((sessionId ? { ...event, sessionId } : event) as DialogRequest);
+  } else if (!isDialogMethod(event.method)) {
+    // Confirm, select, input and editor requests arrive through the server's
+    // list of pending requests, which renderDialogCards shows.
+    console.warn('[App] Unknown extension UI method:', event.method);
   }
 }
 
@@ -2222,8 +2218,8 @@ async function switchSession(sessionFile: string | null | undefined, session: Si
     loadingSnapshot = null;
     pendingAssistantError = null;
     retryStatusElement = null;
-    dialogHandler.clearCurrentDialog();
     viewingActiveSession = false;
+    renderDialogCards();
     
     state.reset();
     showTypingIndicator(false);

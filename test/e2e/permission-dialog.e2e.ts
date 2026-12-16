@@ -122,8 +122,10 @@ async function createSession(t: TestContext) {
   return { sessionId: session.id, ...fake };
 }
 
-async function openPage(t: TestContext, sessionId: string, snapshot?: object) {
-  const context = await browser!.newContext({ serviceWorkers: 'block' });
+const PHONE = { viewport: { width: 390, height: 664 }, isMobile: true, hasTouch: true };
+
+async function openPage(t: TestContext, sessionId: string, snapshot?: object, device: object = {}) {
+  const context = await browser!.newContext({ serviceWorkers: 'block', ...device });
   t.after(() => context.close());
   await context.addInitScript((id) => localStorage.setItem('tau-active-live-session-id', id), sessionId);
   const page = await context.newPage();
@@ -151,7 +153,15 @@ function confirmRequest(id: string, extra: Partial<PendingDialog> = {}): Pending
 }
 
 async function expectDialog(page: Page, title = 'Permission required') {
-  await page.waitForFunction((text) => document.querySelector('#dialog-container:not(.hidden) .dialog-title')?.textContent === text, title, { timeout: 5000 });
+  await page.waitForFunction((text) => [...document.querySelectorAll('#messages .dialog-card-title')].some(element => element.textContent === text), title, { timeout: 5000 });
+}
+
+function card(id: string) {
+  return `#messages .dialog-card[data-request-id="${id}"]`;
+}
+
+async function expectNoCards(page: Page) {
+  await page.waitForSelector('#messages .dialog-card', { state: 'detached' });
 }
 
 test('a snapshot restores a permission request that arrived before the browser connected', async (t) => {
@@ -172,13 +182,12 @@ test('a resolved dialog stays dismissed when an older snapshot arrives and sends
   await expectDialog(page);
 
   liveManager.broadcast({ type: 'live_session_snapshot', sessionId, pendingDialogs: [], interactionRevision: 2 });
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  await expectNoCards(page);
   liveManager.broadcast({ type: 'live_session_snapshot', sessionId, ...staleSnapshot });
   // Observe the stale snapshot after it has traversed the WebSocket, rather
-  // than relying on an arbitrary sleep to prove that no modal returned.
-  await page.waitForFunction(() => document.querySelector('#dialog-container')?.classList.contains('hidden'));
+  // than relying on an arbitrary sleep to prove that no card returned.
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  assert.equal(await page.locator('#dialog-container').isVisible(), false);
+  assert.equal(await page.locator('#messages .dialog-card').count(), 0);
   assert.deepEqual(commands.filter((command) => command.type === 'extension_ui_response'), []);
 });
 
@@ -206,13 +215,13 @@ test('switching tabs preserves the original approval deadline and never sends ca
   });
   await expectDialog(page);
   await page.click(`.live-tab[data-session-id="${other.sessionId}"]`);
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  await expectNoCards(page);
   await page.clock.runFor(4000);
   // The tab's kept conversation comes back without a new snapshot request.
   await page.click(`.live-tab[data-session-id="${sessionId}"]`);
   await page.waitForSelector(`.live-tab.active[data-session-id="${sessionId}"]`);
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  assert.equal(await page.locator('#dialog-container').isVisible(), false, 'an expired request must not get a fresh timeout on tab return');
+  assert.equal(await page.locator('#messages .dialog-card').count(), 0, 'an expired request must not get a fresh timeout on tab return');
   assert.deepEqual(commands.filter((command) => command.type === 'extension_ui_response'), []);
 });
 
@@ -223,11 +232,11 @@ test('the first browser reply dismisses the same request in every browser withou
   const second = await openPage(t, sessionId);
   emit(confirmRequest('two-browsers'));
   await Promise.all([expectDialog(first), expectDialog(second)]);
-  await first.click('#dialog-yes');
-  await Promise.all([
-    first.waitForSelector('#dialog-container.hidden', { state: 'attached' }),
-    second.waitForSelector('#dialog-container.hidden', { state: 'attached' }),
-  ]);
+  await first.click(`${card('two-browsers')} [data-action="yes"]`);
+  await Promise.all([expectNoCards(first), expectNoCards(second)]);
+  // Only the browser that answered keeps a note of the answer.
+  assert.equal(await first.locator('#messages .dialog-summary').textContent(), 'Permission required→Yes');
+  assert.equal(await second.locator('#messages .dialog-summary').count(), 0);
   assert.deepEqual(commands.filter((command) => command.type === 'extension_ui_response'), [
     { type: 'extension_ui_response', id: 'two-browsers', confirmed: true },
   ]);
@@ -245,14 +254,14 @@ test('a delivery acknowledgement cannot resolve a dialog or let the browser subm
     await route.fulfill({ json: { type: 'response', command: command.type, id: command.id, success: true, data: { delivered: true } } });
   });
   await expectDialog(page);
-  await page.click('#dialog-yes');
-  await page.waitForSelector('#dialog-yes:disabled');
-  assert.equal(await page.locator('#dialog-container').isVisible(), true, 'only registry resolution may dismiss the pending interaction');
+  await page.click(`${card('delivery-only')} [data-action="yes"]`);
+  await page.waitForSelector(`${card('delivery-only')} [data-action="yes"]:disabled`);
+  assert.equal(await page.locator(card('delivery-only')).isVisible(), true, 'only registry resolution may dismiss the pending interaction');
   await page.waitForFunction(() => document.querySelector('.dialog-response-notice[role="status"]')?.textContent?.startsWith('Response sent.'));
   assert.equal(await page.locator('.dialog-response-error').count(), 0, 'a delivered reply is not an error');
 
   liveManager.broadcast({ type: 'live_session_snapshot', sessionId, pendingDialogs: [], interactionRevision: 2 });
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  await expectNoCards(page);
 });
 
 test('returning to a tab waits for the current reply before sending its queued instruction', async (t) => {
@@ -459,18 +468,19 @@ test('failed dialog delivery can be retried, but a late failure cannot resurrect
     await route.fulfill({ json: { success: false, error: 'Pi stdin write failed' } });
   });
   await expectDialog(page);
-  await page.click('#dialog-yes');
+  await page.click(`${card('retry')} [data-action="yes"]`);
   await page.waitForSelector('.dialog-response-error');
-  assert.equal(await page.locator('#dialog-yes').isEnabled(), true);
-  assert.equal(await page.locator('#dialog-container').isVisible(), true);
-  await page.click('#dialog-no');
-  await page.waitForSelector('#dialog-no:disabled');
+  assert.equal(await page.locator(`${card('retry')} [data-action="yes"]`).isEnabled(), true);
+  assert.equal(await page.locator(card('retry')).isVisible(), true);
+  await page.click(`${card('retry')} [data-action="no"]`);
+  await page.waitForSelector(`${card('retry')} [data-action="no"]:disabled`);
   liveManager.broadcast({ type: 'live_session_snapshot', sessionId, pendingDialogs: [], interactionRevision: 2 });
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  await expectNoCards(page);
   const response = page.waitForResponse(response => response.url().endsWith('/api/rpc') && response.request().postDataJSON().type === 'extension_ui_response');
   releaseFailure();
   await (await response).finished();
-  assert.equal(await page.locator('#dialog-container').isVisible(), false);
+  await page.waitForSelector('#messages .dialog-summary', { state: 'detached' });
+  assert.equal(await page.locator('#messages .dialog-card').count(), 0);
   assert.equal(attempts, 2);
 });
 
@@ -515,7 +525,7 @@ test('Abort cancels an unanswered approval before acknowledging idle and running
   assert.equal(reply.cancelled, true);
   assert.equal(reply.confirmed, undefined);
   assert.ok(commands.indexOf(stop) < commands.indexOf(reply), 'Abort must reach Pi before the cancelled hook resumes');
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  await expectNoCards(page);
   assert.equal(await page.locator('#status-text').textContent(), 'Stopping…');
   assert.deepEqual(commands.filter(command => command.type === 'prompt'), []);
   const prompt = nextCommand('prompt');
@@ -523,7 +533,7 @@ test('Abort cancels an unanswered approval before acknowledging idle and running
   assert.equal((await prompt).message, 'continue after the stopped operation');
 });
 
-test('confirm, select, input and editor requests are shown in order without cancelling one another', async (t) => {
+test('concurrent confirm, select, input and editor requests are all shown and each can be answered in any order', async (t) => {
   if (skipUnlessBrowser(t)) return;
   const { sessionId, emit, commands } = await createSession(t);
   emit(confirmRequest('confirm'));
@@ -531,24 +541,107 @@ test('confirm, select, input and editor requests are shown in order without canc
   emit({ type: 'extension_ui_request', method: 'input', id: 'input', title: 'Enter a value' });
   emit({ type: 'extension_ui_request', method: 'editor', id: 'editor', title: 'Edit a value', prefill: 'original' });
   const page = await openPage(t, sessionId);
-  await expectDialog(page);
-  await page.click('#dialog-no');
-  await expectDialog(page, 'Choose an option');
-  await page.getByText('two', { exact: true }).click();
-  await expectDialog(page, 'Enter a value');
-  await page.fill('#dialog-input', 'typed value');
-  await page.press('#dialog-input', 'Enter');
   await expectDialog(page, 'Edit a value');
-  assert.equal(await page.locator('#dialog-textarea').inputValue(), 'original');
-  await page.fill('#dialog-textarea', 'edited value');
-  await page.click('#dialog-save');
-  await page.waitForSelector('#dialog-container.hidden', { state: 'attached' });
+  assert.deepEqual(await page.locator('#messages .dialog-card').evaluateAll(cards => cards.map(card => (card as HTMLElement).dataset.requestId)),
+    ['confirm', 'select', 'input', 'editor'], 'every pending request is shown, oldest first');
+
+  assert.equal(await page.locator(`${card('editor')} textarea`).inputValue(), 'original');
+  await page.fill(`${card('editor')} textarea`, 'edited value');
+  await page.click(`${card('editor')} [data-action="save"]`);
+  await page.locator(card('select')).getByText('two', { exact: true }).click();
+  await page.fill(`${card('input')} input`, 'typed value');
+  await page.press(`${card('input')} input`, 'Enter');
+  await page.click(`${card('confirm')} [data-action="no"]`);
+  await expectNoCards(page);
   assert.deepEqual(commands.filter(command => command.type === 'extension_ui_response'), [
-    { type: 'extension_ui_response', id: 'confirm', confirmed: false },
+    { type: 'extension_ui_response', id: 'editor', value: 'edited value' },
     { type: 'extension_ui_response', id: 'select', value: 'two' },
     { type: 'extension_ui_response', id: 'input', value: 'typed value' },
-    { type: 'extension_ui_response', id: 'editor', value: 'edited value' },
+    { type: 'extension_ui_response', id: 'confirm', confirmed: false },
   ]);
+});
+
+test('on a phone, a long command leaves its buttons reachable and the conversation scrollable', async (t) => {
+  if (skipUnlessBrowser(t)) return;
+  const { sessionId, emit, nextCommand } = await createSession(t);
+  const page = await openPage(t, sessionId, undefined, PHONE);
+  const earlier = Array.from({ length: 40 }, (_, i) => `Earlier paragraph ${i + 1}.`).join('\n\n');
+  emit({ type: 'agent_start' });
+  emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: earlier }] } });
+  await page.waitForFunction(() => document.getElementById('messages')?.textContent?.includes('Earlier paragraph 40.'));
+  const command = `${'x'.repeat(2000)} && ${Array.from({ length: 80 }, (_, i) => `echo step-${i}`).join(' \\\n  && ')}`;
+  emit(confirmRequest('long', { message: `Allow this command?\n\n${command}` }));
+  await expectDialog(page);
+
+  // A long card is shown from its top, so the command is read from its
+  // start, and its buttons stay on screen above the composer.
+  const yes = `${card('long')} [data-action="yes"]`;
+  const placed = (selector: string) => {
+    const title = document.querySelector(`${selector} .dialog-card-title`)!.getBoundingClientRect();
+    const button = document.querySelector(`${selector} [data-action="yes"]`)!.getBoundingClientRect();
+    const composerTop = document.querySelector('.input-area')!.getBoundingClientRect().top;
+    return title.top >= document.getElementById('messages')!.getBoundingClientRect().top
+      && button.top >= 0 && button.bottom <= composerTop;
+  };
+  await page.waitForFunction(placed, card('long'));
+  // Nothing covers the buttons once the phone sidebar has slid away.
+  await page.waitForFunction(() => document.getElementById('sidebar')!.getBoundingClientRect().right <= 0);
+  const uncovered = () => page.locator(yes).evaluate((button) => {
+    const rect = button.getBoundingClientRect();
+    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === button;
+  });
+  assert.equal(await uncovered(), true);
+
+  // The conversation scrolls while the request waits. Once the card is out
+  // of view, a bar above the composer leads back to it.
+  const box = (await page.locator('#messages').boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + 40);
+  await page.mouse.wheel(0, -20000);
+  await page.waitForFunction(() => document.getElementById('messages')!.scrollTop === 0);
+  await page.waitForSelector('#dialog-jump:not(.hidden)');
+  assert.equal(await page.locator('#dialog-jump').innerText().then(text => text.includes('1 request waiting for your answer')), true);
+  await page.click('#dialog-jump');
+  await page.waitForSelector('#dialog-jump.hidden', { state: 'attached' });
+  await page.waitForFunction(() => {
+    const button = document.querySelector('.dialog-card [data-action="yes"]')!.getBoundingClientRect();
+    return button.top >= 0 && button.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
+  });
+  assert.equal(await uncovered(), true);
+
+  const reply = nextCommand('extension_ui_response');
+  await page.click(yes);
+  assert.equal((await reply).confirmed, true);
+});
+
+test('choosing Other in a select leads straight to a focused input card below the answered choice', async (t) => {
+  if (skipUnlessBrowser(t)) return;
+  const { sessionId, emit, nextCommand } = await createSession(t);
+  const page = await openPage(t, sessionId);
+  const title = 'Runtime\nWhich runtime?';
+  emit({ type: 'extension_ui_request', method: 'select', id: 'runtime', title, options: ['1. Node — Use Node', '2. Other (type your own answer)'] });
+  await expectDialog(page, title);
+  assert.equal(await page.locator(`${card('runtime')} .dialog-card-title`).innerText(), title, 'line breaks in a title are kept');
+
+  const choice = nextCommand('extension_ui_response');
+  await page.locator(card('runtime')).getByText('2. Other (type your own answer)', { exact: true }).click();
+  assert.equal((await choice).value, '2. Other (type your own answer)');
+  emit({ type: 'extension_ui_request', method: 'input', id: 'runtime-other', title: `${title}\nOther answer`, placeholder: 'Type your answer' });
+  await page.waitForSelector(`${card('runtime-other')} input:focus`);
+  assert.equal(await page.locator(card('runtime')).count(), 0);
+  // The answered choice stays as a one-line note right above the new card.
+  assert.equal(await page.evaluate(() => {
+    const cards = document.querySelector('#messages .dialog-cards');
+    const before = cards?.previousElementSibling;
+    return before?.classList.contains('dialog-summary') ? before.querySelector('.dialog-summary-answer')?.textContent : null;
+  }), '2. Other (type your own answer)');
+
+  const answer = nextCommand('extension_ui_response');
+  await page.keyboard.type('Bun');
+  await page.keyboard.press('Enter');
+  assert.equal((await answer).value, 'Bun');
+  await expectNoCards(page);
+  assert.deepEqual(await page.locator('#messages .dialog-summary-answer').allTextContents(), ['2. Other (type your own answer)', 'Bun']);
 });
 
 test('prompt acceptance cannot dispatch a second queued instruction before the first operation starts', async (t) => {

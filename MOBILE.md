@@ -24,6 +24,12 @@ Everything customised for mobile (≤768px) compared to the desktop experience.
 - **System font** — SF Pro via `-apple-system` on mobile
 - **Copy button always visible** — small clipboard icon at 40% opacity instead of hover-only text
 
+## Extension Requests
+- **Cards in the conversation** — questions and permission requests from extensions appear at the end of the conversation, so the page stays scrollable while you decide
+- **Buttons stay reachable** — on a long command, the card's buttons stay on screen just above the chat input, with 44px touch targets
+- **Jump bar** — when you scroll away from a waiting card, a bar above the chat input takes you back to it
+- **No surprise keyboard** — a text field in a card takes focus only right after you answered the previous card, as when choosing "Other" leads to a typed answer
+
 ## Input Area
 - **16px font size** — prevents iOS Safari auto-zoom on focus
 - **No autofocus** — keyboard doesn't hijack the screen on load/navigation
