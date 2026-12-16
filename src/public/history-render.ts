@@ -24,15 +24,18 @@ export type SessionHistoryEntry = {
 /** A user image: its base64 data, or, from a server snapshot, a link to it. */
 export type HistoryImage = { data: string; mimeType: string; url?: string };
 
-export type HistoryUserItem = { kind: 'user'; content: string; images?: HistoryImage[] };
-export type HistoryAssistantItem = {
+/** Where the entry an item came from sits in the session's history. */
+type FromEntry = { entry: number };
+
+export type HistoryUserItem = FromEntry & { kind: 'user'; content: string; images?: HistoryImage[] };
+export type HistoryAssistantItem = FromEntry & {
   kind: 'assistant';
   content: MessageContentBlock[] | string;
   usage?: UsageRecord;
   /** Final provider error for this reply, shown inside the message. */
   error?: string;
 };
-export type HistoryToolCallItem = {
+export type HistoryToolCallItem = FromEntry & {
   kind: 'toolCall';
   toolCallId: string;
   toolName: string;
@@ -42,7 +45,7 @@ export type HistoryToolCallItem = {
 };
 
 /** The divider for a finished compaction, at the point where it happened. */
-export type HistoryCompactionItem = {
+export type HistoryCompactionItem = FromEntry & {
   kind: 'compaction';
   summary: string;
   tokensBefore?: number;
@@ -84,7 +87,8 @@ function findRecoveredErrorEntries(entries: SessionHistoryEntry[]): Set<number> 
   return recovered;
 }
 
-export function buildHistoryItems(entries: SessionHistoryEntry[]): HistoryBuildResult {
+/** `start` is where `entries` begins in the session's history. */
+export function buildHistoryItems(entries: SessionHistoryEntry[], start = 0): HistoryBuildResult {
   const items: HistoryItem[] = [];
   const toolCallItems = new Map<string, HistoryToolCallItem>();
   const recoveredErrorEntries = findRecoveredErrorEntries(entries);
@@ -97,6 +101,7 @@ export function buildHistoryItems(entries: SessionHistoryEntry[]): HistoryBuildR
     const entry = entries[index];
     if (entry.type === 'compaction') {
       items.push({
+        entry: start + index,
         kind: 'compaction',
         summary: typeof entry.summary === 'string' ? entry.summary : '',
         ...(typeof entry.tokensBefore === 'number' ? { tokensBefore: entry.tokensBefore } : {}),
@@ -130,7 +135,7 @@ export function buildHistoryItems(entries: SessionHistoryEntry[]): HistoryBuildR
             }))
         : [];
       if (content || images.length > 0) {
-        items.push({ kind: 'user', content: content || '', images: images.length > 0 ? images : undefined });
+        items.push({ entry: start + index, kind: 'user', content: content || '', images: images.length > 0 ? images : undefined });
       }
     } else if (msg.role === 'assistant') {
       const blocks = (msg.content as MessageContentBlock[]) || [];
@@ -144,6 +149,7 @@ export function buildHistoryItems(entries: SessionHistoryEntry[]): HistoryBuildR
 
       if (text || thinkingBlocks.length > 0 || error) {
         items.push({
+          entry: start + index,
           kind: 'assistant',
           content: contentBlocks.length > 0 ? contentBlocks : text,
           usage: msg.usage,
@@ -163,6 +169,7 @@ export function buildHistoryItems(entries: SessionHistoryEntry[]): HistoryBuildR
       for (const tc of blocks) {
         if (tc.type !== 'toolCall') continue;
         const item: HistoryToolCallItem = {
+          entry: start + index,
           kind: 'toolCall',
           toolCallId: String(tc.id || ''),
           toolName: String(tc.name || ''),

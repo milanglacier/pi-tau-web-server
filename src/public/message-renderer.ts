@@ -45,8 +45,9 @@ export class MessageRenderer {
       if (!toggle || !this.container.contains(toggle)) return;
       const content = toggle.nextElementSibling;
       if (content) this.fillThinking(content);
-      content?.classList.toggle('expanded');
-      toggle.classList.toggle('expanded');
+      const open = !!content?.classList.toggle('expanded');
+      toggle.classList.toggle('expanded', open);
+      if (open) this.follower.afterManualExpand();
     });
   }
 

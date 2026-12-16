@@ -22,6 +22,11 @@ const SCROLL_DOWN_KEYS = new Set(['ArrowDown', 'PageDown', 'End', ' ']);
  * bottom, so a scroll up must win from its first pixel or the next update
  * undoes it. Following starts again when the reader scrolls back down to the
  * bottom, or when the app asks for it.
+ *
+ * While following, the view also returns to the bottom whenever an item
+ * changes height. History items off screen are laid out at an estimated
+ * height and take their real one as they come into view, so the bottom moves
+ * after a scroll has reached it.
  */
 export class BottomFollower {
   private container: HTMLElement;
@@ -34,12 +39,14 @@ export class BottomFollower {
   private lastScrollDownInput = -Infinity;
   private touchY: number | undefined;
   private draggingScrollbar = false;
+  private held = false;
 
   constructor(container: HTMLElement) {
     this.container = container;
     this.lastTop = container.scrollTop;
     container.addEventListener('scroll', () => this.onScroll(), { passive: true });
     this.watchReaderInput();
+    this.watchItemHeights();
   }
 
   get following() {
@@ -79,7 +86,36 @@ export class BottomFollower {
     for (const listener of this.listeners) listener(following);
   }
 
+  /**
+   * Stop following, and ignore scrolls until `release`. The app uses this
+   * while it moves the view to a reading position, which can pass through
+   * the bottom on the way.
+   */
+  hold() {
+    this.setFollowing(false);
+    this.held = true;
+  }
+
+  /** React to scrolls again. Follows only if the view ended at the bottom. */
+  release() {
+    this.held = false;
+    const bottom = this.container.scrollHeight - this.container.clientHeight;
+    this.setFollowing(bottom - this.container.scrollTop <= AT_BOTTOM_DISTANCE);
+  }
+
+  /**
+   * Call right after the reader opens a collapsible section inside the
+   * conversation. When the opened content pushes the bottom below the view,
+   * stop following so the height watcher keeps the opened section in place.
+   */
+  afterManualExpand() {
+    if (!this.isFollowing || this.held) return;
+    const bottom = this.container.scrollHeight - this.container.clientHeight;
+    if (bottom - this.container.scrollTop > AT_BOTTOM_DISTANCE) this.setFollowing(false);
+  }
+
   private onScroll() {
+    if (this.held) return;
     const top = this.container.scrollTop;
     const bottom = this.container.scrollHeight - this.container.clientHeight;
     const distance = bottom - top;
@@ -143,6 +179,15 @@ export class BottomFollower {
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select'))) return;
       if (SCROLL_DOWN_KEYS.has(event.key) && !(event.key === ' ' && event.shiftKey)) scrollingDown();
     });
+    // Opening a native <details> block (such as a compaction summary) grows the
+    // item after the click's default action runs, before the next paint.
+    this.container.addEventListener('click', (event) => {
+      const summary = (event.target as Element | null)?.closest('summary');
+      const details = summary?.parentElement;
+      if (details instanceof HTMLDetailsElement && !details.open) {
+        queueMicrotask(() => this.afterManualExpand());
+      }
+    }, options);
     // A press on the container itself, rather than on a message, is a press
     // on its scrollbar.
     this.container.addEventListener('pointerdown', (event) => {
@@ -155,6 +200,23 @@ export class BottomFollower {
     };
     window.addEventListener('pointerup', stopDragging, options);
     window.addEventListener('pointercancel', stopDragging, options);
+  }
+
+  private watchItemHeights() {
+    const heights = new ResizeObserver(() => {
+      // A scroll made earlier in this frame has had no scroll event yet. A
+      // reader who just scrolled up must not be pulled back down.
+      this.onScroll();
+      if (this.isFollowing && !this.held) this.jumpToBottom();
+    });
+    const items = new MutationObserver((changes) => {
+      for (const change of changes) {
+        for (const node of change.removedNodes) if (node instanceof Element) heights.unobserve(node);
+        for (const node of change.addedNodes) if (node instanceof Element) heights.observe(node);
+      }
+    });
+    items.observe(this.container, { childList: true });
+    for (const item of this.container.children) heights.observe(item);
   }
 
   private jumpToBottom() {

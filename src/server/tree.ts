@@ -140,6 +140,7 @@ export type NavigableSession = {
   isStreaming: boolean;
   entries: JsonRecord[];
   historyEpoch: number;
+  streamingReply?: unknown;
   send: (command: RpcCommand, opts?: { timeoutMs?: number }) => Promise<RpcResponse>;
   snapshot: () => JsonRecord;
   manager: { broadcast: (data: unknown) => void; broadcastUpdated: (id: string) => void };
@@ -264,6 +265,7 @@ export async function navigateTree(session: NavigableSession, entryId: string): 
     // the child is authoritative, so even when verification fails below every
     // client must be re-rendered onto whatever the child actually has.
     session.entries = pathFromRoot(byId, newLeafId) as unknown as JsonRecord[];
+    session.streamingReply = null;
     session.historyEpoch++;
     session.manager.broadcast({ type: 'live_session_snapshot', sessionId: session.id, ...session.snapshot() });
     session.manager.broadcastUpdated(session.id);

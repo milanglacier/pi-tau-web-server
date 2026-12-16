@@ -16,6 +16,8 @@ type PiMessageContent = string | Array<{ type: string; text?: string }>;
 type PiMessage = { role?: string; content?: PiMessageContent; usage?: JsonRecord; model?: string };
 /** A compaction Pi is running right now. `startedAt` is a Unix time in milliseconds. */
 export type CompactionState = { reason: string; startedAt: number };
+/** An assistant reply still being streamed, with the thinking and text sent so far. */
+export type StreamingReply = { thinking: string; text: string };
 type PiCompactionResult = { summary?: unknown; firstKeptEntryId?: unknown; tokensBefore?: unknown; estimatedTokensAfter?: unknown };
 type PiRpcPayload = {
   command?: string;
@@ -118,6 +120,10 @@ export class PiRpcSession {
   navigateCommandChecked: boolean;
   /** The compaction Pi is running, from compaction_start until compaction_end. */
   compaction: CompactionState | null = null;
+  /** The assistant reply currently streaming, or null between replies. */
+  streamingReply: StreamingReply | null = null;
+  /** Counts broadcast events in this session so browsers can skip duplicates and replay events newer than a snapshot. */
+  private eventSeq = 0;
   /** Counts compaction_start events, so a compact command can tell whether Pi began compacting. */
   compactionRevision = 0;
   /** Pi's auto-compaction setting as last reported by this Pi process. */
@@ -182,10 +188,12 @@ export class PiRpcSession {
   /**
    * The session's state and history. With `tail`, only the newest part of the
    * history is included, at least `tail` entries; `entriesStart` says where it
-   * begins, and the browser asks for the rest with `historyPage`.
+   * begins, and the browser asks for the rest with `historyPage`. With
+   * `include`, that part also reaches back to the entry at that index, so the
+   * browser can show the place its reader left.
    */
-  snapshot({ tail }: { tail?: number } = {}) {
-    const entriesStart = tail === undefined ? 0 : historySplitAt(this.entries, this.entries.length - tail);
+  snapshot({ tail, include = Infinity }: { tail?: number; include?: number } = {}) {
+    const entriesStart = tail === undefined ? 0 : historySplitAt(this.entries, Math.min(this.entries.length - tail, include));
     return {
       session: this.metadata(),
       pendingDialogs: this.dialogSnapshot(),
@@ -193,9 +201,13 @@ export class PiRpcSession {
       entries: this.linkedEntries(entriesStart, this.entries.length),
       entriesStart,
       historyEpoch: this.historyEpoch,
+      eventSeq: this.eventSeq,
       model: this.model,
       thinkingLevel: this.thinkingLevel,
       isStreaming: this.isStreaming,
+      streamingReply: this.streamingReply && (this.streamingReply.thinking || this.streamingReply.text)
+        ? { ...this.streamingReply }
+        : null,
       compaction: this.compaction,
       sessionFile: this.sessionFile,
       sessionName: this.sessionName,
@@ -455,7 +467,10 @@ export class PiRpcSession {
     this.abortState = 'idle';
     // A delayed acknowledgement belongs to the operation it stopped, not a
     // newer turn that may already have started after agent_settled.
-    if (this.operationRevision === this.abortOperationRevision) this.isStreaming = false;
+    if (this.operationRevision === this.abortOperationRevision) {
+      this.isStreaming = false;
+      this.streamingReply = null;
+    }
     this.diagnostic('abort_acknowledged');
     this.manager.broadcastUpdated(this.id);
   }
@@ -555,6 +570,7 @@ export class PiRpcSession {
       this.clearDialogs('operation_completed', true);
       if (!this.abortPromise) this.abortState = 'idle';
       this.isStreaming = false;
+      this.streamingReply = null;
     }
     if (type === 'agent_start') this.operationRevision++;
     if (type === 'agent_start' || type === 'turn_start') this.isStreaming = true;
@@ -589,16 +605,28 @@ export class PiRpcSession {
     if ((type === 'message_start' || type === 'message_end') && event.message) {
       this.trackMessage(event.message, type);
     }
+    if (type === 'message_start' && event.message?.role === 'assistant') {
+      this.streamingReply = { thinking: '', text: '' };
+    } else if (type === 'message_update') {
+      const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+      if (update && (update.type === 'thinking_delta' || update.type === 'text_delta') && typeof update.delta === 'string') {
+        if (!this.streamingReply) this.streamingReply = { thinking: '', text: '' };
+        if (update.type === 'thinking_delta') this.streamingReply.thinking += update.delta;
+        else this.streamingReply.text += update.delta;
+      }
+    }
     // NOTE: the assistant `message_end` event carries `event.message.model` as
     // a bare id describing WHICH model produced that message, not a selection
     // change. Overwriting `this.model` with it downgraded the canonical
     // {provider,id} object to a bare string and propagated to all clients via
     // broadcastUpdated. Do NOT touch model identity here — only record usage.
     if (type === 'message_end' && event.message?.role === 'assistant') {
+      this.streamingReply = null;
       if (event.message.usage) this.contextUsage = { ...(this.contextUsage || {}), usage: event.message.usage };
     }
 
-    this.manager.broadcast({ type: 'event', sessionId: this.id, event });
+    const eventSeq = ++this.eventSeq;
+    this.manager.broadcast({ type: 'event', sessionId: this.id, event: { ...event, eventSeq } });
     this.manager.broadcastUpdated(this.id);
   }
 
