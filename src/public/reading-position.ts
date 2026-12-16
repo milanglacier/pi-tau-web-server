@@ -24,8 +24,9 @@ const SETTLED_FRAMES = 3;
 const HOLD_MS = 2000;
 
 /**
- * The position of the top of the view. Null when no history entry is at or
- * above it, as in a conversation that has only content that arrived live.
+ * The position of the top of the view. For a conversation started in an empty
+ * tab, where no snapshot entry exists yet, this anchors to the first message
+ * as entry 0. Returns null when the conversation has no messages.
  */
 export function readPosition(container: HTMLElement, epoch: number): ReadingPosition | null {
   const top = container.getBoundingClientRect().top;
@@ -40,7 +41,11 @@ export function readPosition(container: HTMLElement, epoch: number): ReadingPosi
   }
   let element = children[Math.min(low, children.length - 1)] as HTMLElement | undefined;
   while (element && element.dataset.entry === undefined) element = element.previousElementSibling as HTMLElement | undefined;
-  if (!element) return null;
+  if (!element) {
+    const first = container.querySelector<HTMLElement>(':scope > .message');
+    if (!first || first.dataset.entry !== undefined) return null;
+    return { epoch, entry: 0, part: 0, offset: top - first.getBoundingClientRect().top };
+  }
   let part = 0;
   let before = element.previousElementSibling as HTMLElement | null;
   while (before && before.dataset.entry === element.dataset.entry) {

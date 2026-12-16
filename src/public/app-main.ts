@@ -32,6 +32,7 @@ type LiveSessionSnapshotData = {
   sessionFile?: string | null;
   session?: LiveSession;
   isStreaming?: boolean;
+  streamingReply?: { thinking: string; text: string; seq: number } | null;
   model?: ModelRecord | null;
   thinkingLevel?: string;
   entries?: SessionHistoryEntry[];
@@ -187,6 +188,7 @@ const launcherPanel = setupLauncherPanel({
 let currentStreamingElement: HTMLElement | null = null;
 let currentStreamingText = '';
 let currentStreamingThinking = '';
+let currentStreamingSeq = 0;
 // Queued messages wait until the conversation and its current status are restored.
 let applyingMissedEvents = false;
 // A failed assistant reply is kept here until the whole turn settles. Pi may
@@ -467,6 +469,7 @@ wsClient.addEventListener('liveSessionSnapshot', (e: Event) => {
   // New entries replace the history a kept view was built from, for example
   // after a session tree navigation.
   if (detail.sessionId && detail.entries) parkedViews.delete(detail.sessionId);
+  if (!detail.sessionId || detail.sessionId === activeLiveSessionId) liveSessionLoadToken++;
   applyLiveSessionSnapshot(detail);
 });
 
@@ -519,6 +522,7 @@ function handleLiveSessionClosed(closedId: string) {
     currentStreamingElement = null;
     currentStreamingThinking = '';
     currentStreamingText = '';
+    currentStreamingSeq = 0;
     pendingAssistantError = null;
     retryStatusElement = null;
     state.reset();
@@ -650,9 +654,14 @@ function restoreActiveLiveSession() {
   }
 }
 
+// Identifies the latest snapshot load so a slow earlier response cannot
+// replace a newer one for the same tab.
+let liveSessionLoadToken = 0;
+
 async function selectLiveSession(id: string) {
   const session = liveSessions.find(s => s.id === id);
   if (!session) return;
+  const loadToken = ++liveSessionLoadToken;
   // Selecting the shown tab again reloads it from the server.
   const reload = id === activeLiveSessionId && viewingActiveSession;
   if (reload) saveReadingPosition();
@@ -677,6 +686,7 @@ async function selectLiveSession(id: string) {
   currentStreamingElement = null;
   currentStreamingThinking = '';
   currentStreamingText = '';
+  currentStreamingSeq = 0;
   pendingAssistantError = null;
   retryStatusElement = null;
   state.reset();
@@ -694,12 +704,20 @@ async function selectLiveSession(id: string) {
     }
     const res = await fetch(`/api/live-sessions/${encodeURIComponent(id)}/snapshot?${params}`);
     const data = await res.json();
+    if (loadToken !== liveSessionLoadToken || id !== activeLiveSessionId) return;
     if (!res.ok || data.error) {
       handleLiveSessionClosed(id);
       throw new Error(data.error || 'Live session not found');
     }
-    applyLiveSessionSnapshot({ ...data, sessionId: id }, requestedAtRevision, position);
+    // Keep any scroll or jump to the bottom the reader made during the download.
+    let appliedPosition = position;
+    if (reload && shownHistoryEpoch !== undefined) {
+      saveReadingPosition();
+      appliedPosition = loadPosition(id);
+    }
+    applyLiveSessionSnapshot({ ...data, sessionId: id }, requestedAtRevision, appliedPosition);
   } catch (e) {
+    if (loadToken !== liveSessionLoadToken || id !== activeLiveSessionId) return;
     messageRenderer.renderError((e instanceof Error ? e.message : '') || 'Failed to load live session snapshot');
     return;
   }
@@ -1092,7 +1110,9 @@ function handleAgentSettled() {
   state.setStreaming(false);
   showTypingIndicator(false);
   currentStreamingElement = null;
+  currentStreamingThinking = '';
   currentStreamingText = '';
+  currentStreamingSeq = 0;
   updateUI();
 
   // Pi has finished its end hooks, compaction and queued continuations.
@@ -1165,16 +1185,9 @@ function handleMessageUpdate(event: AppEvent) {
 
   if (assistantMessageEvent.type !== 'thinking_delta' && assistantMessageEvent.type !== 'text_delta') return;
 
-  // A page that joins a reply in the middle has missed its earlier deltas.
-  // The update carries the reply so far, this delta included.
-  const message = event.message;
-  if (!currentStreamingElement && typeof message === 'object' && Array.isArray(message.content) && message.content.length > 0) {
-    currentStreamingElement = messageRenderer.renderAssistantMessage({ content: '' }, true);
-    currentStreamingThinking = getMessageThinking(message);
-    currentStreamingText = getMessageText(message);
-    if (currentStreamingThinking) messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
-    if (currentStreamingText) messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
-    return;
+  if (typeof event.streamSeq === 'number') {
+    if (event.streamSeq <= currentStreamingSeq) return;
+    currentStreamingSeq = event.streamSeq;
   }
 
   if (assistantMessageEvent.type === 'thinking_delta') {
@@ -2174,6 +2187,7 @@ async function switchSession(sessionFile: string | null | undefined, session: Si
     currentStreamingElement = null;
     currentStreamingThinking = '';
     currentStreamingText = '';
+    currentStreamingSeq = 0;
     pendingAssistantError = null;
     retryStatusElement = null;
     dialogHandler.clearCurrentDialog();
@@ -2289,6 +2303,7 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
   currentStreamingElement = null;
   currentStreamingThinking = '';
   currentStreamingText = '';
+  currentStreamingSeq = 0;
   clearConversation();
   retryStatusElement = null;
   sessionTotalCost = 0;
@@ -2297,14 +2312,23 @@ function applyLiveSessionSnapshot(data: LiveSessionSnapshotData, requestedAtRevi
   contextTokensEstimated = false;
   lastUsage = null;
 
+  const hasStreamingReply = !!(data.streamingReply && (data.streamingReply.thinking || data.streamingReply.text));
   if (data.entries && data.entries.length > 0) {
     const start = data.entriesStart || 0;
     const olderEntries = data.historyEpoch !== undefined ? start : 0;
     renderSessionHistory(data.entries, start,
       olderEntries > 0 ? { sessionId, epoch: data.historyEpoch!, end: olderEntries } : null,
       position && position.epoch === data.historyEpoch ? position : null);
-  } else {
+  } else if (!hasStreamingReply) {
     messageRenderer.renderWelcome();
+  }
+  if (hasStreamingReply && data.streamingReply) {
+    currentStreamingElement = messageRenderer.renderAssistantMessage({ content: '' }, true);
+    currentStreamingThinking = data.streamingReply.thinking || '';
+    currentStreamingText = data.streamingReply.text || '';
+    currentStreamingSeq = data.streamingReply.seq || 0;
+    if (currentStreamingThinking) messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
+    if (currentStreamingText) messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
   }
   // A compaction still running when the tab is opened or reloaded. The tab's
   // metadata already holds the newest of the snapshot and live events.
@@ -2745,6 +2769,8 @@ type ParkedView = {
   streamingElement: HTMLElement | null;
   streamingText: string;
   streamingThinking: string;
+  streamingSeq: number;
+  historyEpoch: number | undefined;
   pendingAssistantError: PendingAssistantError | null;
   retryStatusElement: HTMLElement | null;
   compactionRow: CompactionRowRef | null;
@@ -2787,6 +2813,8 @@ function parkActiveView() {
     streamingElement: currentStreamingElement,
     streamingText: currentStreamingText,
     streamingThinking: currentStreamingThinking,
+    streamingSeq: currentStreamingSeq,
+    historyEpoch: shownHistoryEpoch,
     pendingAssistantError,
     retryStatusElement,
     compactionRow,
@@ -2809,6 +2837,7 @@ function parkActiveView() {
   currentStreamingElement = null;
   currentStreamingText = '';
   currentStreamingThinking = '';
+  currentStreamingSeq = 0;
   pendingAssistantError = null;
   retryStatusElement = null;
   activeViewReady = false;
@@ -2826,6 +2855,8 @@ function restoreParkedView(sessionId: string, view: ParkedView, session: LiveSes
   currentStreamingElement = view.streamingElement;
   currentStreamingText = view.streamingText;
   currentStreamingThinking = view.streamingThinking;
+  currentStreamingSeq = view.streamingSeq;
+  shownHistoryEpoch = view.historyEpoch;
   pendingAssistantError = view.pendingAssistantError;
   retryStatusElement = view.retryStatusElement;
   sessionTotalCost = view.totalCost;
@@ -2880,10 +2911,12 @@ function bufferParkedEvent(sessionId: string, event: AppEvent) {
     const update = event.assistantMessageEvent;
     // Other updates describe tool calls, which message_end repeats in full.
     if (update?.type !== 'text_delta' && update?.type !== 'thinking_delta') return;
+    if (typeof event.streamSeq === 'number' && event.streamSeq <= view.streamingSeq) return;
     const last = events[events.length - 1];
     if (last?.type === 'message_update' && last.assistantMessageEvent?.type === update.type) {
       events[events.length - 1] = {
         ...last,
+        ...(typeof event.streamSeq === 'number' ? { streamSeq: event.streamSeq } : {}),
         assistantMessageEvent: { ...last.assistantMessageEvent, delta: (last.assistantMessageEvent.delta || '') + (update.delta || '') },
       };
       return;

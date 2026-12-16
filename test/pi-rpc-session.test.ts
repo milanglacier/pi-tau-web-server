@@ -681,3 +681,27 @@ test('extension-refresh: prompt ack triggers get_state refresh and broadcast', a
     liveManager.sessions.delete(session.id);
   }
 });
+
+test('snapshot includes the streaming reply accumulated from RPC deltas and clears it when the reply finishes', () => {
+  const { session, manager } = makeSession();
+  session.handleEvent({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  assert.equal(session.snapshot().streamingReply, null);
+
+  session.handleEvent({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'plan ' } });
+  session.handleEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'hello ' } });
+  session.handleEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'world' } });
+
+  assert.deepEqual(session.snapshot().streamingReply, { thinking: 'plan ', text: 'hello world', seq: 3 });
+  const deltaSeqs = manager.broadcasts
+    .filter((b) => b.event?.type === 'message_update')
+    .map((b) => b.event?.streamSeq);
+  assert.deepEqual(deltaSeqs, [1, 2, 3]);
+
+  session.handleEvent({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'hello world' }] } });
+  assert.equal(session.snapshot().streamingReply, null);
+
+  session.handleEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'aborted reply' } });
+  assert.deepEqual(session.snapshot().streamingReply, { thinking: '', text: 'aborted reply', seq: 4 });
+  session.handleEvent({ type: 'agent_settled' });
+  assert.equal(session.snapshot().streamingReply, null);
+});

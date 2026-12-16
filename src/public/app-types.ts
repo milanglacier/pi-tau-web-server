@@ -94,6 +94,7 @@ export type AppEvent = {
   session?: LiveSession;
   message?: AppMessage | string;
   assistantMessageEvent?: { type?: string; delta?: string };
+  streamSeq?: number;
   toolCallId?: string;
   parentToolCallId?: string;
   toolName?: string;

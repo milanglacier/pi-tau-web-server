@@ -120,21 +120,99 @@ test('a reader who scrolled up is at the same place after the connection returns
 
 test('a reply that is streaming when the connection returns shows its text from the start', async (t: TestContext) => {
   if (skipUnlessBrowser(t)) return;
-  const { page, errors, broadcast } = await openNestedPage(t);
-  const update = (delta: string, text: string) => broadcast({
+  const { page, errors, session } = await openNestedPage(t);
+  const usage = {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const sendEvent = (event: JsonAgentSessionEvent) => session.handleEvent(event as Record<string, unknown>);
+  const sendTextDelta = (delta: string) => sendEvent({
     type: 'message_update',
+    usage,
     assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta },
-    message: { role: 'assistant', content: [{ type: 'text', text }] },
-  } as unknown as JsonAgentSessionEvent);
-  broadcast({ type: 'message_start', message: { role: 'assistant', content: [] } } as unknown as JsonAgentSessionEvent);
-  update('reply-start ', 'reply-start ');
+  });
+  sendEvent({
+    type: 'message_start',
+    message: {
+      role: 'assistant', content: [], api: 'anthropic-messages', provider: 'anthropic',
+      model: 'claude-sonnet-4-5', usage, stopReason: 'stop', timestamp: Date.now(),
+    },
+  });
+  sendTextDelta('reply-start ');
   await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('reply-start'));
 
   await markConversation(page);
   dropConnections();
+  sendTextDelta('reply-middle ');
   await waitForRebuild(page);
-  update('reply-end', 'reply-start reply-middle reply-end');
+  await page.waitForFunction(() =>
+    document.querySelector('#messages > .message:last-of-type')?.textContent?.includes('reply-start reply-middle'));
+  sendTextDelta('reply-end');
   await page.waitForFunction(() =>
     document.querySelector('#messages > .message:last-of-type')?.textContent?.includes('reply-start reply-middle reply-end'));
+  const text = await page.locator('#messages > .message').last().textContent();
+  assert.equal(text?.match(/reply-middle/g)?.length, 1);
+  await assertNoPageErrors(errors);
+});
+
+test('returning to a kept tab still saves a later reading position across reloads', async (t: TestContext) => {
+  if (skipUnlessBrowser(t)) return;
+  const fileA = writeLongChat('kept-tab-a', 20);
+  const fileB = writeLongChat('kept-tab-b', 4);
+  const { page, errors } = await openPage(t);
+  await page.click(sessionItemSelector(fileA));
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('kept-tab-a-user-0'));
+  await page.click(sessionItemSelector(fileB));
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('kept-tab-b-user-0'));
+
+  // Switch back to tab A from the tab bar so it restores from the kept view.
+  const tabAId = liveManager.findBySessionFile(fileA)!.id;
+  await page.locator(`.live-tab[data-session-id="${tabAId}"]`).click();
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('kept-tab-a-asst-19'));
+  await page.evaluate(() => {
+    const container = document.getElementById('messages')!;
+    container.style.scrollBehavior = 'auto';
+    document.querySelectorAll('#messages > .message.assistant')[4].scrollIntoView();
+    container.scrollTop += 400;
+  });
+  await page.waitForSelector('#scroll-bottom-btn:not(.hidden)');
+  await page.waitForTimeout(300);
+  const expected = await topOfView(page);
+  assert.match(expected.text, /kept-tab-a-asst-4/);
+
+  await page.reload();
+  await page.waitForSelector('#messages > .message');
+  await assertAtPosition(page, expected, 'after reloading a kept tab');
+  await assertNoPageErrors(errors);
+});
+
+test('a reader who scrolled up in a conversation started in an empty tab keeps their place across reloads', async (t: TestContext) => {
+  if (skipUnlessBrowser(t)) return;
+  const { page, errors } = await openPage(t);
+  const session = await liveManager.create({ cwd: os.tmpdir() });
+  await page.locator(`.live-tab[data-session-id="${session.id}"]`).click();
+  await page.waitForSelector('#messages > .welcome');
+
+  for (let i = 0; i < 6; i++) {
+    session.handleEvent({ type: 'message_start', message: { role: 'user', content: `fresh-user-${i}` } });
+    const body = Array.from({ length: 12 }, (_, p) => `fresh-asst-${i} paragraph ${p}. `.repeat(8)).join('\n\n');
+    session.handleEvent({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: body }] } });
+  }
+  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('fresh-asst-5'));
+
+  await page.evaluate(() => {
+    const container = document.getElementById('messages')!;
+    container.style.scrollBehavior = 'auto';
+    document.querySelectorAll('#messages > .message.assistant')[1].scrollIntoView();
+    container.scrollTop += 300;
+  });
+  await page.waitForSelector('#scroll-bottom-btn:not(.hidden)');
+  await page.waitForTimeout(300);
+  const expected = await topOfView(page);
+  assert.match(expected.text, /fresh-asst-1/);
+
+  await page.reload();
+  await page.waitForSelector('#messages > .message');
+  await assertAtPosition(page, expected, 'after reloading an empty-started tab');
   await assertNoPageErrors(errors);
 });
