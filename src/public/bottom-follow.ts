@@ -71,6 +71,16 @@ export class BottomFollower {
     });
   }
 
+  /**
+   * Call right after removing content. When the content gets shorter, the
+   * browser moves the view up on its own, and its scroll event can arrive
+   * after new content has grown the conversation again. Measuring now keeps
+   * that move from looking like the reader scrolling up.
+   */
+  afterRemoval() {
+    this.onScroll();
+  }
+
   /** Drop a scroll to the bottom that has not run yet. */
   cancelScroll() {
     if (this.frame !== undefined) cancelAnimationFrame(this.frame);

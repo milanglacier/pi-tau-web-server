@@ -1,7 +1,8 @@
 /**
- * Dialogs - Handles extension UI dialogs
+ * Dialogs - Extension requests shown as cards at the end of the conversation
  */
 
+import type { BottomFollower } from './bottom-follow.js';
 import { isImeComposition } from './keyboard.js';
 
 export type DialogRequest = {
@@ -19,161 +20,157 @@ export type DialogRequest = {
   [key: string]: unknown;
 };
 
-export class DialogHandler {
-  container: HTMLElement;
-  transport: { send(data: unknown): void | Promise<void> };
-  getSessionId: (() => string | null) | null;
-  currentDialog: HTMLElement | null;
-  currentRequest: { id?: string; sessionId: string | null; request: DialogRequest | null; responding?: boolean } | null;
-  timeoutId: ReturnType<typeof setTimeout> | null;
-  onIdle: (() => void) | null;
+type Transport = { send(data: unknown): void | Promise<void> };
 
-  constructor(container: HTMLElement, transport: { send(data: unknown): void | Promise<void> }, getSessionId: (() => string | null) | null = null) {
-    this.container = container;
-    // Approval must not make the session's Abort button or other tabs
-    // unreachable. Only the dialog sheet intercepts pointer events.
-    this.container.style.pointerEvents = 'none';
-    this.transport = transport;
-    this.getSessionId = getSessionId;
-    this.currentDialog = null;
-    this.currentRequest = null;
-    this.timeoutId = null;
-    this.onIdle = null;
+type DialogMethod = 'confirm' | 'select' | 'input' | 'editor';
+
+const DEFAULT_TITLES: Record<DialogMethod, string> = {
+  confirm: 'Confirm',
+  select: 'Select an option',
+  input: 'Input',
+  editor: 'Editor',
+};
+
+// An input or editor card takes focus when this browser answered another card
+// of the same tab this recently, as when a choice leads to a follow-up
+// question. A request that arrives on its own does not take focus, so it does
+// not open the keyboard on a phone.
+const FOLLOW_UP_FOCUS_MS = 5000;
+
+// Space between the last card and the composer that covers the bottom of
+// the conversation.
+const COMPOSER_GAP_PX = 8;
+
+type Card = {
+  id: string;
+  sessionId: string | null;
+  request: DialogRequest;
+  element: HTMLElement;
+  /** The buttons at the bottom of the card. */
+  footer: HTMLElement;
+  /** The text field of an input or editor card. */
+  field?: HTMLInputElement | HTMLTextAreaElement;
+  timer?: ReturnType<typeof setTimeout>;
+  /** The answer this browser is sending or has sent, as shown in the summary. */
+  answer?: string;
+  /** The one-line summary that replaced the card after the server resolved it. */
+  summary?: HTMLElement;
+};
+
+/**
+ * Shows the pending confirm, select, input and editor requests of the shown
+ * tab as cards at the end of its conversation, so the reader can scroll the
+ * conversation while deciding.
+ *
+ * The server's list of pending requests is the only source of truth. A card
+ * goes away when that list no longer has its request. A card with a deadline
+ * also goes away when the deadline passes, because the server's update cannot
+ * arrive while the connection is down. When this browser answered it, the
+ * card leaves a one-line summary in the conversation; this summary exists only
+ * on this page. A request resolved any other way, such as in another browser,
+ * by a timeout, or by Abort, just disappears.
+ */
+export class DialogCards {
+  /** Called whenever the shown tab gains its first pending card or loses its last one. */
+  onPendingChange: ((pending: boolean) => void) | null = null;
+
+  private container: HTMLElement;
+  private root: HTMLElement;
+  private jumpBar: HTMLButtonElement;
+  private inputArea: HTMLElement;
+  private follower: BottomFollower;
+  private transport: Transport;
+  private sessionId: string | null = null;
+  private cards = new Map<string, Card>();
+  private lastAnsweredAt = -Infinity;
+  private titleCount = 0;
+  private frame: number | undefined;
+  private pending = false;
+
+  constructor(options: {
+    /** The scrolling conversation. */
+    container: HTMLElement;
+    /** Shown above the composer while every card is scrolled out of view. */
+    jumpBar: HTMLButtonElement;
+    /** The composer, which covers the bottom of the conversation. */
+    inputArea: HTMLElement;
+    follower: BottomFollower;
+    transport: Transport;
+  }) {
+    this.container = options.container;
+    this.jumpBar = options.jumpBar;
+    this.inputArea = options.inputArea;
+    this.follower = options.follower;
+    this.transport = options.transport;
+    this.root = document.createElement('div');
+    this.root.className = 'dialog-cards';
+    this.root.setAttribute('role', 'region');
+    this.root.setAttribute('aria-label', 'Requests waiting for your answer');
+
+    // The cards stay the last item of the conversation. Messages are added,
+    // the conversation is rebuilt, and kept views are swapped in elsewhere,
+    // so new items are moved above the cards after each change. Moving the
+    // other items, not the cards, keeps the focus in a card's text field.
+    new MutationObserver(() => this.mount()).observe(this.container, { childList: true });
+
+    this.container.addEventListener('scroll', () => this.scheduleUpdate(), { passive: true });
+    const sizes = new ResizeObserver(() => this.scheduleUpdate());
+    sizes.observe(this.container);
+    sizes.observe(this.inputArea);
+    sizes.observe(this.root);
+    this.jumpBar.addEventListener('click', () => this.jumpToFirstCard());
   }
 
-  showSelect(request: DialogRequest) {
-    this.clearCurrentDialog();
+  /**
+   * Show `requests`, the pending requests of `sessionId`, in their order.
+   * Pass a null session when no tab is shown. Cards already shown keep their
+   * state, such as text typed into them.
+   */
+  show(sessionId: string | null, requests: DialogRequest[]) {
+    if (sessionId !== this.sessionId) {
+      for (const card of this.cards.values()) this.dispose(card);
+      this.cards.clear();
+      this.sessionId = sessionId;
+      this.lastAnsweredAt = -Infinity;
+    }
+    const now = Date.now();
+    const live = new Map<string, DialogRequest>();
+    for (const request of requests) {
+      if (!request.id || !isDialogMethod(request.method)) continue;
+      // Pi and Tau own expiry. Use the original absolute deadline, never a
+      // fresh timeout when a snapshot or tab switch shows the request again.
+      if (request.expiresAt !== undefined && request.expiresAt <= now) continue;
+      live.set(request.id, request);
+    }
 
-    const { id, title, options, timeout, sessionId } = request;
+    let removed = false;
+    for (const card of [...this.cards.values()]) {
+      if (live.has(card.id)) continue;
+      if (card.answer !== undefined) this.collapse(card);
+      else this.dispose(card);
+      this.cards.delete(card.id);
+      removed = true;
+    }
 
-    const dialog = document.createElement('div');
-    dialog.className = 'dialog';
-    dialog.innerHTML = `
-      <div class="dialog-title">${this.escapeHtml(title || 'Select an option')}</div>
-      <div class="dialog-options" id="dialog-options"></div>
-      <div class="dialog-actions">
-        <button id="dialog-cancel">Cancel</button>
-      </div>
-    `;
+    const added: Card[] = [];
+    for (const [id, request] of live) {
+      if (this.cards.has(id)) continue;
+      const card = this.createCard(id, request);
+      this.cards.set(id, card);
+      this.root.appendChild(card.element);
+      added.push(card);
+    }
 
-    const optionsContainer = dialog.querySelector('#dialog-options')!;
-    
-    (options || []).forEach((option: string) => {
-      const optionDiv = document.createElement('div');
-      optionDiv.className = 'dialog-option';
-      optionDiv.textContent = option;
-      optionDiv.onclick = () => {
-        this.respond(id, { value: option }, sessionId);
-      };
-      optionsContainer.appendChild(optionDiv);
-    });
-
-    dialog.querySelector('#dialog-cancel')!.onclick = () => {
-      this.respond(id, { cancelled: true }, sessionId);
-    };
-
-    this.showDialog(dialog, timeout, id, sessionId, request);
-  }
-
-  showConfirm(request: DialogRequest) {
-    this.clearCurrentDialog();
-
-    const { id, title, message, timeout, sessionId } = request;
-
-    const dialog = document.createElement('div');
-    dialog.className = 'dialog';
-    dialog.innerHTML = `
-      <div class="dialog-title">${this.escapeHtml(title || 'Confirm')}</div>
-      ${message ? `<div class="dialog-message">${this.escapeHtml(message)}</div>` : ''}
-      <div class="dialog-actions">
-        <button id="dialog-no">No</button>
-        <button id="dialog-yes">Yes</button>
-      </div>
-    `;
-
-    dialog.querySelector('#dialog-yes')!.onclick = () => {
-      this.respond(id, { confirmed: true }, sessionId);
-    };
-
-    dialog.querySelector('#dialog-no')!.onclick = () => {
-      this.respond(id, { confirmed: false }, sessionId);
-    };
-
-    this.showDialog(dialog, timeout, id, sessionId, request);
-  }
-
-  showInput(request: DialogRequest) {
-    this.clearCurrentDialog();
-
-    const { id, title, placeholder, timeout, sessionId } = request;
-
-    const dialog = document.createElement('div');
-    dialog.className = 'dialog';
-    dialog.innerHTML = `
-      <div class="dialog-title">${this.escapeHtml(title || 'Input')}</div>
-      <input type="text" class="dialog-input" id="dialog-input" placeholder="${this.escapeHtml(placeholder || '')}" />
-      <div class="dialog-actions">
-        <button id="dialog-cancel">Cancel</button>
-        <button id="dialog-submit">Submit</button>
-      </div>
-    `;
-
-    const input = dialog.querySelector<HTMLInputElement>('#dialog-input');
-    if (!input) return;
-    
-    const submit = () => {
-      const value = input.value.trim();
-      this.respond(id, value ? { value } : { cancelled: true }, sessionId);
-    };
-
-    input.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (isImeComposition(e)) return;
-      if (e.key === 'Enter') submit();
-    });
-
-    dialog.querySelector('#dialog-submit')!.onclick = submit;
-    dialog.querySelector('#dialog-cancel')!.onclick = () => {
-      this.respond(id, { cancelled: true }, sessionId);
-    };
-
-    this.showDialog(dialog, timeout, id, sessionId, request);
-    
-    // Focus input after a short delay
-    setTimeout(() => input.focus(), 100);
-  }
-
-  showEditor(request: DialogRequest) {
-    this.clearCurrentDialog();
-
-    const { id, title, prefill, timeout, sessionId } = request;
-
-    const dialog = document.createElement('div');
-    dialog.className = 'dialog';
-    dialog.innerHTML = `
-      <div class="dialog-title">${this.escapeHtml(title || 'Editor')}</div>
-      <textarea class="dialog-textarea" id="dialog-textarea">${this.escapeHtml(prefill || '')}</textarea>
-      <div class="dialog-actions">
-        <button id="dialog-cancel">Cancel</button>
-        <button id="dialog-save">Save</button>
-      </div>
-    `;
-
-    const textarea = dialog.querySelector<HTMLTextAreaElement>('#dialog-textarea');
-    if (!textarea) return;
-
-    dialog.querySelector('#dialog-save')!.onclick = () => {
-      const value = textarea.value;
-      this.respond(id, value ? { value } : { cancelled: true }, sessionId);
-    };
-
-    dialog.querySelector('#dialog-cancel')!.onclick = () => {
-      this.respond(id, { cancelled: true }, sessionId);
-    };
-
-    this.showDialog(dialog, timeout, id, sessionId, request);
-    
-    // Focus textarea after a short delay
-    setTimeout(() => textarea.focus(), 100);
+    this.mount();
+    if (removed) this.follower.afterRemoval();
+    this.scheduleUpdate();
+    const followUp = performance.now() - this.lastAnsweredAt < FOLLOW_UP_FOCUS_MS;
+    const field = followUp ? added.find(card => card.field)?.field : undefined;
+    if (field) {
+      requestAnimationFrame(() => {
+        if (field.isConnected) field.focus();
+      });
+    }
   }
 
   showNotification(request: DialogRequest) {
@@ -197,81 +194,246 @@ export class DialogHandler {
     }
   }
 
-  showDialog(dialogElement: HTMLElement, timeout: number | undefined, requestId: string | undefined, sessionId: string | null = null, request: DialogRequest | null = null) {
-    dialogElement.style.pointerEvents = 'auto';
-    dialogElement.setAttribute('role', 'dialog');
-    this.currentDialog = dialogElement;
-    this.currentRequest = { id: requestId, sessionId, request };
-    this.container.innerHTML = '';
-    this.container.appendChild(dialogElement);
-    this.container.classList.remove('hidden');
+  private createCard(id: string, request: DialogRequest): Card {
+    const method = request.method as DialogMethod;
+    const element = document.createElement('div');
+    element.className = 'dialog-card';
+    element.dataset.requestId = id;
+    element.dataset.method = method;
+    element.setAttribute('role', 'group');
 
-    // Pi and Tau own expiry. Use the original absolute deadline, never a
-    // fresh timeout when a snapshot or tab switch renders the request again.
-    const expiresAt = request?.expiresAt;
-    if (expiresAt !== undefined) {
-      this.timeoutId = setTimeout(() => {
-        this.clearCurrentDialog();
-        this.onIdle?.();
-      }, Math.max(0, expiresAt - Date.now()));
-    }
-  }
+    const title = textElement('div', 'dialog-card-title', request.title || DEFAULT_TITLES[method]);
+    title.id = `dialog-card-title-${++this.titleCount}`;
+    element.setAttribute('aria-labelledby', title.id);
+    element.appendChild(title);
 
-  clearCurrentDialog() {
-    if (this.timeoutId) {
-      clearTimeout(this.timeoutId);
-      this.timeoutId = null;
-    }
-    
-    this.container.innerHTML = '';
-    this.container.classList.add('hidden');
-    this.currentDialog = null;
-    this.currentRequest = null;
-  }
+    const footer = document.createElement('div');
+    footer.className = 'dialog-card-footer';
+    const card: Card = { id, sessionId: this.sessionId, request, element, footer };
+    const actions = document.createElement('div');
+    actions.className = 'dialog-card-actions';
+    footer.appendChild(actions);
+    const cancel = () => this.respond(card, { cancelled: true }, 'Cancelled');
 
-  async respond(id: string | undefined, response: Record<string, unknown>, sessionId: string | null = null) {
-    const current = this.currentRequest;
-    if (!current || current.id !== id || current.responding) return;
-    current.responding = true;
-    const dialog = this.currentDialog!;
-    const controls = dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>('button, input, textarea');
-    controls.forEach(control => { control.disabled = true; });
-    dialog.setAttribute('aria-busy', 'true');
-    try {
-      await this.transport.send({
-        type: 'extension_ui_response', id,
-        sessionId: sessionId || this.getSessionId?.(),
-        ...response,
+    if (method === 'confirm') {
+      if (request.message) element.appendChild(textElement('div', 'dialog-card-message', request.message));
+      actions.append(
+        actionButton('No', 'no', false, () => this.respond(card, { confirmed: false }, 'No')),
+        actionButton('Yes', 'yes', true, () => this.respond(card, { confirmed: true }, 'Yes')),
+      );
+    } else if (method === 'select') {
+      const options = document.createElement('div');
+      options.className = 'dialog-card-options';
+      for (const option of request.options || []) {
+        const button = textElement('button', 'dialog-card-option', option) as HTMLButtonElement;
+        button.type = 'button';
+        button.addEventListener('click', () => this.respond(card, { value: option }, option));
+        options.appendChild(button);
+      }
+      element.appendChild(options);
+      actions.append(actionButton('Cancel', 'cancel', false, cancel));
+    } else if (method === 'input') {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'dialog-card-input';
+      input.placeholder = request.placeholder || '';
+      input.enterKeyHint = 'send';
+      input.setAttribute('aria-labelledby', title.id);
+      const submit = () => {
+        const value = input.value.trim();
+        if (value) this.respond(card, { value }, value);
+        else cancel();
+      };
+      input.addEventListener('keydown', (event) => {
+        if (isImeComposition(event)) return;
+        if (event.key === 'Enter') submit();
       });
-      // A successful write is not operation completion. The full server
-      // registry, not this transport acknowledgement, dismisses the dialog.
-      // That update travels over the WebSocket, so with the socket down the
-      // sheet stays until the reconnect snapshot. Say so rather than freeze.
-      if (this.currentRequest !== current) return;
-      this.notice(dialog, 'status', 'Response sent. Waiting for the server to confirm…');
+      element.appendChild(input);
+      card.field = input;
+      actions.append(actionButton('Cancel', 'cancel', false, cancel), actionButton('Submit', 'submit', true, submit));
+    } else {
+      const textarea = document.createElement('textarea');
+      textarea.className = 'dialog-card-textarea';
+      textarea.value = request.prefill || '';
+      textarea.setAttribute('aria-labelledby', title.id);
+      element.appendChild(textarea);
+      card.field = textarea;
+      const save = () => {
+        const value = textarea.value;
+        if (value) this.respond(card, { value }, value);
+        else cancel();
+      };
+      actions.append(actionButton('Cancel', 'cancel', false, cancel), actionButton('Save', 'save', true, save));
+    }
+
+    element.appendChild(footer);
+    if (request.expiresAt !== undefined) {
+      card.timer = setTimeout(() => this.expire(card), Math.max(0, request.expiresAt - Date.now()));
+    }
+    return card;
+  }
+
+  private async respond(card: Card, response: Record<string, unknown>, answer: string) {
+    if (card.answer !== undefined || this.cards.get(card.id) !== card) return;
+    card.answer = answer;
+    this.lastAnsweredAt = performance.now();
+    const controls = card.element.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>('button, input, textarea');
+    controls.forEach(control => { control.disabled = true; });
+    card.element.setAttribute('aria-busy', 'true');
+    try {
+      await this.transport.send({ type: 'extension_ui_response', id: card.id, sessionId: card.sessionId, ...response });
+      // A successful write is not operation completion. The server's list of
+      // pending requests, not this acknowledgement, removes the card. That
+      // update travels over the WebSocket, so with the socket down the card
+      // stays until the reconnect snapshot. Say so rather than freeze.
+      if (this.cards.get(card.id) !== card) return;
+      this.notice(card, 'status', 'Response sent. Waiting for the server to confirm…');
     } catch (error) {
-      if (this.currentRequest !== current) return;
-      current.responding = false;
+      // The request was resolved some other way while this reply was sent.
+      // It was not this browser's answer, so drop its summary.
+      if (card.summary) {
+        card.summary.remove();
+        return;
+      }
+      if (this.cards.get(card.id) !== card) return;
+      card.answer = undefined;
       controls.forEach(control => { control.disabled = false; });
-      dialog.removeAttribute('aria-busy');
-      this.notice(dialog, 'alert', error instanceof Error ? error.message : 'Could not send response. Please retry.');
+      card.element.removeAttribute('aria-busy');
+      this.notice(card, 'alert', error instanceof Error ? error.message : 'Could not send response. Please retry.');
     }
   }
 
-  private notice(dialog: HTMLElement, role: 'status' | 'alert', text: string) {
-    let notice = dialog.querySelector<HTMLElement>('.dialog-response-notice');
+  private notice(card: Card, role: 'status' | 'alert', text: string) {
+    let notice = card.footer.querySelector<HTMLElement>('.dialog-response-notice');
     if (!notice) {
       notice = document.createElement('div');
-      dialog.appendChild(notice);
+      card.footer.appendChild(notice);
     }
     notice.className = role === 'alert' ? 'dialog-response-notice dialog-response-error' : 'dialog-response-notice';
     notice.setAttribute('role', role);
     notice.textContent = text;
   }
 
-  escapeHtml(text: string) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+  /** Replace an answered card with a one-line summary where the card was. */
+  private collapse(card: Card) {
+    const summary = document.createElement('div');
+    summary.className = 'dialog-summary';
+    summary.dataset.requestId = card.id;
+    const title = oneLine(card.request.title || DEFAULT_TITLES[card.request.method as DialogMethod]);
+    const answer = oneLine(card.answer || '');
+    summary.title = `${title} → ${answer}`;
+    summary.append(
+      textElement('span', 'dialog-summary-title', title),
+      textElement('span', 'dialog-summary-arrow', '→'),
+      textElement('span', 'dialog-summary-answer', answer),
+    );
+    card.summary = summary;
+    this.dispose(card);
+    // The summary is a normal conversation item: later messages go below it.
+    this.container.insertBefore(summary, this.root.parentNode === this.container ? this.root : null);
   }
+
+  private expire(card: Card) {
+    if (this.cards.get(card.id) !== card) return;
+    this.dispose(card);
+    this.cards.delete(card.id);
+    this.mount();
+    this.follower.afterRemoval();
+    this.scheduleUpdate();
+  }
+
+  private dispose(card: Card) {
+    if (card.timer) clearTimeout(card.timer);
+    card.element.remove();
+  }
+
+  private mount() {
+    if (this.cards.size === 0) {
+      this.root.remove();
+    } else if (this.root.parentNode !== this.container) {
+      this.container.appendChild(this.root);
+    } else {
+      while (this.root.nextSibling) this.container.insertBefore(this.root.nextSibling, this.root);
+    }
+    const pending = this.cards.size > 0;
+    if (pending !== this.pending) {
+      this.pending = pending;
+      this.onPendingChange?.(pending);
+    }
+  }
+
+  /** Scroll so the top of the first card, less a margin, is at the top of the view. */
+  private jumpToFirstCard() {
+    const first = this.cards.values().next().value;
+    if (!first?.element.isConnected) return;
+    const top = first.element.getBoundingClientRect().top - this.container.getBoundingClientRect().top;
+    this.container.scrollTo({ top: this.container.scrollTop + top - 12, behavior: 'smooth' });
+  }
+
+  /** The bottom of the part of the conversation the composer does not cover. */
+  private visibleBottom(view: DOMRect) {
+    if (this.inputArea.offsetHeight === 0) return view.bottom;
+    return Math.min(view.bottom, this.inputArea.getBoundingClientRect().top);
+  }
+
+  private scheduleUpdate() {
+    if (this.frame !== undefined) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = undefined;
+      this.update();
+    });
+  }
+
+  /** Keep the last card clear of the composer, and show the jump bar while every card is out of view. */
+  private update() {
+    if (!this.root.isConnected) {
+      this.jumpBar.classList.add('hidden');
+      return;
+    }
+    const view = this.container.getBoundingClientRect();
+    const visibleBottom = this.visibleBottom(view);
+    // At the bottom of the conversation, the composer must not cover the
+    // buttons of the last card.
+    const padding = parseFloat(getComputedStyle(this.container).paddingBottom) || 0;
+    const clearance = `${Math.max(0, view.bottom - visibleBottom + COMPOSER_GAP_PX - padding)}px`;
+    if (this.root.style.paddingBottom !== clearance) {
+      this.root.style.paddingBottom = clearance;
+      this.follower.scrollToBottom();
+    }
+    let inView = false;
+    for (const card of this.cards.values()) {
+      const rect = card.element.getBoundingClientRect();
+      if (rect.bottom > view.top && rect.top < visibleBottom) inView = true;
+    }
+    const count = this.cards.size;
+    const showJump = count > 0 && !inView;
+    this.jumpBar.classList.toggle('hidden', !showJump);
+    if (showJump) {
+      this.jumpBar.querySelector('.dialog-jump-label')!.textContent =
+        count === 1 ? '1 request waiting for your answer' : `${count} requests waiting for your answer`;
+    }
+  }
+}
+
+export function isDialogMethod(method: unknown): method is DialogMethod {
+  return method === 'confirm' || method === 'select' || method === 'input' || method === 'editor';
+}
+
+function oneLine(text: string) {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function textElement(tag: string, className: string, text: string) {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.textContent = text;
+  return element;
+}
+
+function actionButton(label: string, action: string, primary: boolean, onClick: () => void) {
+  const button = textElement('button', primary ? 'primary-btn' : 'secondary-btn', label) as HTMLButtonElement;
+  button.type = 'button';
+  button.dataset.action = action;
+  button.addEventListener('click', onClick);
+  return button;
 }

@@ -8,6 +8,10 @@
 - Pi's terminal-only commands such as `/settings` are no longer sent to the model as text. Tau keeps them in the input and explains why.
 - If you had scrolled up, you return to the same message after the phone wakes, the connection returns, or you close and reopen the browser. If you were at the bottom, you see the newest content.
 
+### Changed
+
+- Extension questions and permission requests appear together as cards at the end of the conversation instead of a popup, so you can scroll and read while you decide, and on phones the Yes/No buttons of a long command stay in reach. When every waiting card is out of view, a bar above the chat input takes you to the first one.
+
 ### Removed
 
 - The file browser sidebar. Use `@` in the chat input to reference files.

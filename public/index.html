@@ -97,6 +97,10 @@
 
       <!-- Input Area -->
       <div class="input-area">
+        <button type="button" class="dialog-jump hidden" id="dialog-jump">
+          <span class="dialog-jump-label"></span>
+          <span class="dialog-jump-action">Jump <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></span>
+        </button>
         <div class="queued-messages hidden" id="queued-messages"></div>
         <div class="image-previews hidden" id="image-previews"></div>
         <form id="chat-form">
@@ -232,9 +236,6 @@
       </div>
     </form>
   </div>
-
-  <!-- Dialog Container -->
-  <div id="dialog-container" class="hidden"></div>
 
   <!-- Scripts -->
   <!-- Deferred classic scripts run before module scripts in document order,
