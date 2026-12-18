@@ -561,6 +561,34 @@ test('concurrent confirm, select, input and editor requests are all shown and ea
   ]);
 });
 
+test('on a phone, every kind of card shows its title, then its content, then its buttons at the bottom, with nothing overlapping', async (t) => {
+  if (skipUnlessBrowser(t)) return;
+  const { sessionId, emit } = await createSession(t);
+  emit(confirmRequest('confirm', { title: 'Permission Required', message: `Allow bash command?\n\n${'echo step && '.repeat(30)}true` }));
+  emit({ type: 'extension_ui_request', method: 'select', id: 'select', title: 'Runtime\nWhich runtime?', options: ['1. Node — Use Node', '2. Other (type your own answer)'] });
+  emit({ type: 'extension_ui_request', method: 'input', id: 'input', title: 'Runtime\nWhich runtime?\nOther answer', placeholder: 'Type your answer' });
+  emit({ type: 'extension_ui_request', method: 'editor', id: 'editor', title: 'Edit a value', prefill: 'original' });
+  const page = await openPage(t, sessionId, undefined, PHONE);
+  await expectDialog(page, 'Edit a value');
+
+  for (const id of ['confirm', 'select', 'input', 'editor']) {
+    const layout = await page.locator(card(id)).evaluate((element) => {
+      const parts = [...element.children].map(child => ({ name: child.className, rect: child.getBoundingClientRect() }));
+      const box = element.getBoundingClientRect();
+      return {
+        names: parts.map(part => part.name),
+        overlaps: parts.slice(1).filter((part, i) => part.rect.top < parts[i].rect.bottom - 0.5).map(part => part.name),
+        gapBelowButtons: box.bottom - parts[parts.length - 1].rect.bottom,
+      };
+    });
+    assert.equal(layout.names[0], 'dialog-card-title', `${id}: the title comes first`);
+    assert.equal(layout.names.at(-1), 'dialog-card-footer', `${id}: the buttons come last`);
+    assert.equal(layout.names.length, 3, `${id}: one content part between the title and the buttons`);
+    assert.deepEqual(layout.overlaps, [], `${id}: no part covers the one above it`);
+    assert.ok(layout.gapBelowButtons >= 0 && layout.gapBelowButtons <= 2, `${id}: the buttons sit at the bottom of the card`);
+  }
+});
+
 test('on a phone, a long command leaves its buttons reachable and the conversation scrollable', async (t) => {
   if (skipUnlessBrowser(t)) return;
   const { sessionId, emit, nextCommand } = await createSession(t);
