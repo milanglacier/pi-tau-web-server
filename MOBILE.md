@@ -27,7 +27,7 @@ Everything customised for mobile (≤768px) compared to the desktop experience.
 ## Extension Requests
 - **Cards in the conversation** — questions and permission requests from extensions appear at the end of the conversation, so the page stays scrollable while you decide
 - **Buttons stay reachable** — the card's buttons sit at the bottom of the card, above the chat input when you scroll to the end, with 44px touch targets
-- **Jump bar** — when you scroll away from a waiting card, a bar above the chat input takes you back to it
+- **Jump bar** — when every waiting card is scrolled out of view, a bar above the chat input takes you to the first one
 - **No surprise keyboard** — a text field in a card takes focus only right after you answered the previous card, as when choosing "Other" leads to a typed answer
 
 ## Input Area

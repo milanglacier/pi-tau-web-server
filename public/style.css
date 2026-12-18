@@ -2682,23 +2682,6 @@ body.hide-thinking .thinking-block { display: none !important; }
 #abort-btn:hover:not(:disabled) { transform: scale(1.1); }
 #abort-btn:active:not(:disabled) { transform: scale(0.88); transition: transform 0.1s var(--ease); }
 
-/* Primary button */
-.btn-primary {
-  padding: 8px 18px;
-  background: var(--accent);
-  color: white;
-  border: none;
-  border-radius: var(--radius-md);
-  font-weight: 500;
-  cursor: pointer;
-  transition: all var(--duration) var(--ease);
-  font-size: 13px;
-  font-family: inherit;
-}
-
-.btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
-.btn-primary:disabled { opacity: 0.35; cursor: not-allowed; }
-
 .hidden { display: none !important; }
 
 /* ═══════════════════════════════════════════════════════

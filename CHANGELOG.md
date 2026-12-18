@@ -10,7 +10,7 @@
 
 ### Changed
 
-- Extension questions and permission requests appear as cards at the end of the conversation instead of a popup over the page. You can scroll and read the conversation while you decide, every waiting request is shown at once, and a long command no longer pushes the Yes/No buttons out of reach on phones. When a card is out of view, a bar above the chat input takes you back to it.
+- Extension questions and permission requests appear together as cards at the end of the conversation instead of a popup, so you can scroll and read while you decide, and on phones the Yes/No buttons of a long command stay in reach. When every waiting card is out of view, a bar above the chat input takes you to the first one.
 
 ### Removed
 

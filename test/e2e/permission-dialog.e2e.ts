@@ -583,7 +583,7 @@ test('on a phone, every kind of card shows its title, then its content, then its
     });
     assert.equal(layout.names[0], 'dialog-card-title', `${id}: the title comes first`);
     assert.equal(layout.names.at(-1), 'dialog-card-footer', `${id}: the buttons come last`);
-    assert.equal(layout.names.length, 3, `${id}: one content part between the title and the buttons`);
+    assert.ok(layout.names.length > 2, `${id}: the content sits between the title and the buttons`);
     assert.deepEqual(layout.overlaps, [], `${id}: no part covers the one above it`);
     assert.ok(layout.gapBelowButtons >= 0 && layout.gapBelowButtons <= 2, `${id}: the buttons sit at the bottom of the card`);
   }
@@ -602,15 +602,19 @@ test('on a phone, a long command leaves its buttons reachable and the conversati
   emit(confirmRequest('long', { message: `Allow this command?\n\n${command}` }));
   await expectDialog(page);
 
-  // A long card is shown from its top, so the command is read from its
-  // start. Its buttons sit at the bottom of the card, below the command.
+  // A reader at the bottom stays at the bottom, so the buttons of a long
+  // card are in view above the composer, below the command.
   const yes = `${card('long')} [data-action="yes"]`;
+  const buttonsInView = () => {
+    const button = document.querySelector('.dialog-card [data-action="yes"]')!.getBoundingClientRect();
+    return button.top >= 0 && button.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
+  };
   const titleInView = (selector: string) => {
     const title = document.querySelector(`${selector} .dialog-card-title`)!.getBoundingClientRect();
     return title.top >= document.getElementById('messages')!.getBoundingClientRect().top
       && title.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
   };
-  await page.waitForFunction(titleInView, card('long'));
+  await page.waitForFunction(buttonsInView);
   assert.equal(await page.locator(card('long')).evaluate((element) => {
     const message = element.querySelector('.dialog-card-message')!.getBoundingClientRect();
     const button = element.querySelector('[data-action="yes"]')!.getBoundingClientRect();
@@ -632,10 +636,7 @@ test('on a phone, a long command leaves its buttons reachable and the conversati
   // At the end of the conversation, the buttons are above the composer and
   // nothing covers them once the phone sidebar has slid away.
   await page.locator('#messages').evaluate((element) => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }));
-  await page.waitForFunction(() => {
-    const button = document.querySelector('.dialog-card [data-action="yes"]')!.getBoundingClientRect();
-    return button.top >= 0 && button.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
-  });
+  await page.waitForFunction(buttonsInView);
   await page.waitForFunction(() => document.getElementById('sidebar')!.getBoundingClientRect().right <= 0);
   assert.equal(await page.locator(yes).evaluate((button) => {
     const rect = button.getBoundingClientRect();

@@ -32,9 +32,9 @@ const DEFAULT_TITLES: Record<DialogMethod, string> = {
 };
 
 // An input or editor card takes focus when this browser answered another card
-// this recently, as when a choice leads to a follow-up question. A request
-// that arrives on its own does not take focus, so it does not open the
-// keyboard on a phone.
+// of the same tab this recently, as when a choice leads to a follow-up
+// question. A request that arrives on its own does not take focus, so it does
+// not open the keyboard on a phone.
 const FOLLOW_UP_FOCUS_MS = 5000;
 
 // Space between the last card and the composer that covers the bottom of
@@ -63,10 +63,12 @@ type Card = {
  * conversation while deciding.
  *
  * The server's list of pending requests is the only source of truth. A card
- * goes away only when that list no longer has its request. When this browser
- * answered it, the card leaves a one-line summary in the conversation; this
- * summary exists only on this page. A request resolved any other way, such as
- * in another browser, by a timeout, or by Abort, just disappears.
+ * goes away when that list no longer has its request. A card with a deadline
+ * also goes away when the deadline passes, because the server's update cannot
+ * arrive while the connection is down. When this browser answered it, the
+ * card leaves a one-line summary in the conversation; this summary exists only
+ * on this page. A request resolved any other way, such as in another browser,
+ * by a timeout, or by Abort, just disappears.
  */
 export class DialogCards {
   /** Called whenever the shown tab gains its first pending card or loses its last one. */
@@ -129,6 +131,7 @@ export class DialogCards {
       for (const card of this.cards.values()) this.dispose(card);
       this.cards.clear();
       this.sessionId = sessionId;
+      this.lastAnsweredAt = -Infinity;
     }
     const now = Date.now();
     const live = new Map<string, DialogRequest>();
@@ -161,10 +164,12 @@ export class DialogCards {
     this.mount();
     if (removed) this.follower.afterRemoval();
     this.scheduleUpdate();
-    if (added.length > 0) {
-      const followUp = performance.now() - this.lastAnsweredAt < FOLLOW_UP_FOCUS_MS;
-      const field = followUp ? added.find(card => card.field)?.field : undefined;
-      requestAnimationFrame(() => this.reveal(added[0], field));
+    const followUp = performance.now() - this.lastAnsweredAt < FOLLOW_UP_FOCUS_MS;
+    const field = followUp ? added.find(card => card.field)?.field : undefined;
+    if (field) {
+      requestAnimationFrame(() => {
+        if (field.isConnected) field.focus();
+      });
     }
   }
 
@@ -357,34 +362,12 @@ export class DialogCards {
     }
   }
 
-  /**
-   * Bring a new card into view when the reader follows the conversation. A
-   * card taller than the view is shown from its top, so a long command is
-   * read from its start; the conversation then stops following.
-   */
-  private reveal(card: Card, field: HTMLInputElement | HTMLTextAreaElement | undefined) {
-    if (!card.element.isConnected) return;
-    if (this.follower.following) {
-      const view = this.container.getBoundingClientRect();
-      const rect = card.element.getBoundingClientRect();
-      if (rect.height > this.visibleBottom(view) - view.top) {
-        this.follower.setFollowing(false);
-        this.scrollTo(rect.top - view.top, 'instant');
-      }
-    }
-    if (field?.isConnected) field.focus();
-  }
-
+  /** Scroll so the top of the first card, less a margin, is at the top of the view. */
   private jumpToFirstCard() {
     const first = this.cards.values().next().value;
     if (!first?.element.isConnected) return;
     const top = first.element.getBoundingClientRect().top - this.container.getBoundingClientRect().top;
-    this.scrollTo(top, 'smooth');
-  }
-
-  /** Scroll so a point `offset` pixels below the top of the view, less a margin, is at the top. */
-  private scrollTo(offset: number, behavior: ScrollBehavior) {
-    this.container.scrollTo({ top: this.container.scrollTop + offset - 12, behavior });
+    this.container.scrollTo({ top: this.container.scrollTop + top - 12, behavior: 'smooth' });
   }
 
   /** The bottom of the part of the conversation the composer does not cover. */
