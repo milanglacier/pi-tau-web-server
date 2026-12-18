@@ -300,9 +300,9 @@ bottomFollower.onChange((following) => {
 
 scrollBottomBtn.addEventListener('click', scrollToBottom);
 
-// The scroll button would cover the buttons of a card stuck above the
-// composer. While a card waits, the cards are the end of the conversation,
-// and the jump bar takes the reader there.
+// The scroll button floats over the bottom of the conversation, where it
+// could cover the buttons of a card. While a card waits, the cards are the
+// end of the conversation, and the jump bar takes the reader there.
 dialogCards.onPendingChange = (pending) => {
   scrollBottomBtn.classList.toggle('dialog-pending', pending);
 };

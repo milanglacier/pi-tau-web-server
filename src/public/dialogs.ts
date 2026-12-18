@@ -37,16 +37,16 @@ const DEFAULT_TITLES: Record<DialogMethod, string> = {
 // keyboard on a phone.
 const FOLLOW_UP_FOCUS_MS = 5000;
 
-// Space between a card's stuck buttons and the composer that covers the
-// bottom of the conversation.
-const STICKY_GAP_PX = 8;
+// Space between the last card and the composer that covers the bottom of
+// the conversation.
+const COMPOSER_GAP_PX = 8;
 
 type Card = {
   id: string;
   sessionId: string | null;
   request: DialogRequest;
   element: HTMLElement;
-  /** The buttons, which stay in view above the composer. */
+  /** The buttons at the bottom of the card. */
   footer: HTMLElement;
   /** The text field of an input or editor card. */
   field?: HTMLInputElement | HTMLTextAreaElement;
@@ -84,8 +84,6 @@ export class DialogCards {
   private titleCount = 0;
   private frame: number | undefined;
   private pending = false;
-  /** How far above the bottom of the conversation a stuck card footer is placed. */
-  private stickyBottom = 0;
 
   constructor(options: {
     /** The scrolling conversation. */
@@ -403,42 +401,29 @@ export class DialogCards {
     });
   }
 
-  /** Keep stuck buttons above the composer, and show the jump bar while every card is out of view. */
+  /** Keep the last card clear of the composer, and show the jump bar while every card is out of view. */
   private update() {
+    if (!this.root.isConnected) {
+      this.jumpBar.classList.add('hidden');
+      return;
+    }
     const view = this.container.getBoundingClientRect();
     const visibleBottom = this.visibleBottom(view);
-    // At the bottom of the conversation, the last card clears the composer,
-    // so a card that fits on screen never has its buttons stuck over it.
+    // At the bottom of the conversation, the composer must not cover the
+    // buttons of the last card.
     const padding = parseFloat(getComputedStyle(this.container).paddingBottom) || 0;
-    const clearance = `${Math.max(0, view.bottom - visibleBottom + STICKY_GAP_PX - padding)}px`;
+    const clearance = `${Math.max(0, view.bottom - visibleBottom + COMPOSER_GAP_PX - padding)}px`;
     if (this.root.style.paddingBottom !== clearance) {
       this.root.style.paddingBottom = clearance;
       this.follower.scrollToBottom();
     }
     let inView = false;
-    let stuckError: number | undefined;
-    if (this.root.isConnected) {
-      for (const card of this.cards.values()) {
-        const rect = card.element.getBoundingClientRect();
-        if (rect.bottom > view.top && rect.top < visibleBottom) inView = true;
-        // A footer that sits above the bottom of its card is stuck. Browsers
-        // differ in how the conversation's padding moves the place a footer
-        // sticks to, so measure where it is and correct the offset. A footer
-        // pushed up against the top of its card cannot move further, so its
-        // place says nothing about the offset.
-        const footer = card.footer.getBoundingClientRect();
-        const contentTop = card.element.firstElementChild!.getBoundingClientRect().top;
-        if (stuckError === undefined && rect.bottom - footer.bottom > 2 && footer.top - contentTop > 2) {
-          stuckError = footer.bottom - (visibleBottom - STICKY_GAP_PX);
-        }
-      }
-    }
-    if (stuckError !== undefined && Math.abs(stuckError) > 0.5) {
-      this.stickyBottom += stuckError;
-      this.container.style.setProperty('--dialog-card-sticky-bottom', `${this.stickyBottom}px`);
+    for (const card of this.cards.values()) {
+      const rect = card.element.getBoundingClientRect();
+      if (rect.bottom > view.top && rect.top < visibleBottom) inView = true;
     }
     const count = this.cards.size;
-    const showJump = count > 0 && this.root.isConnected && !inView;
+    const showJump = count > 0 && !inView;
     this.jumpBar.classList.toggle('hidden', !showJump);
     if (showJump) {
       this.jumpBar.querySelector('.dialog-jump-label')!.textContent =

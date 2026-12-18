@@ -575,23 +575,19 @@ test('on a phone, a long command leaves its buttons reachable and the conversati
   await expectDialog(page);
 
   // A long card is shown from its top, so the command is read from its
-  // start, and its buttons stay on screen above the composer.
+  // start. Its buttons sit at the bottom of the card, below the command.
   const yes = `${card('long')} [data-action="yes"]`;
-  const placed = (selector: string) => {
+  const titleInView = (selector: string) => {
     const title = document.querySelector(`${selector} .dialog-card-title`)!.getBoundingClientRect();
-    const button = document.querySelector(`${selector} [data-action="yes"]`)!.getBoundingClientRect();
-    const composerTop = document.querySelector('.input-area')!.getBoundingClientRect().top;
     return title.top >= document.getElementById('messages')!.getBoundingClientRect().top
-      && button.top >= 0 && button.bottom <= composerTop;
+      && title.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
   };
-  await page.waitForFunction(placed, card('long'));
-  // Nothing covers the buttons once the phone sidebar has slid away.
-  await page.waitForFunction(() => document.getElementById('sidebar')!.getBoundingClientRect().right <= 0);
-  const uncovered = () => page.locator(yes).evaluate((button) => {
-    const rect = button.getBoundingClientRect();
-    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === button;
-  });
-  assert.equal(await uncovered(), true);
+  await page.waitForFunction(titleInView, card('long'));
+  assert.equal(await page.locator(card('long')).evaluate((element) => {
+    const message = element.querySelector('.dialog-card-message')!.getBoundingClientRect();
+    const button = element.querySelector('[data-action="yes"]')!.getBoundingClientRect();
+    return button.top >= message.bottom;
+  }), true);
 
   // The conversation scrolls while the request waits. Once the card is out
   // of view, a bar above the composer leads back to it.
@@ -603,11 +599,20 @@ test('on a phone, a long command leaves its buttons reachable and the conversati
   assert.equal(await page.locator('#dialog-jump').innerText().then(text => text.includes('1 request waiting for your answer')), true);
   await page.click('#dialog-jump');
   await page.waitForSelector('#dialog-jump.hidden', { state: 'attached' });
+  await page.waitForFunction(titleInView, card('long'));
+
+  // At the end of the conversation, the buttons are above the composer and
+  // nothing covers them once the phone sidebar has slid away.
+  await page.locator('#messages').evaluate((element) => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }));
   await page.waitForFunction(() => {
     const button = document.querySelector('.dialog-card [data-action="yes"]')!.getBoundingClientRect();
     return button.top >= 0 && button.bottom <= document.querySelector('.input-area')!.getBoundingClientRect().top;
   });
-  assert.equal(await uncovered(), true);
+  await page.waitForFunction(() => document.getElementById('sidebar')!.getBoundingClientRect().right <= 0);
+  assert.equal(await page.locator(yes).evaluate((button) => {
+    const rect = button.getBoundingClientRect();
+    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === button;
+  }), true);
 
   const reply = nextCommand('extension_ui_response');
   await page.click(yes);
