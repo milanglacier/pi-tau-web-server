@@ -198,7 +198,12 @@ test('a reader who scrolled up in a conversation started in an empty tab keeps t
     const body = Array.from({ length: 12 }, (_, p) => `fresh-asst-${i} paragraph ${p}. `.repeat(8)).join('\n\n');
     session.handleEvent({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: body }] } });
   }
-  await page.waitForFunction(() => document.getElementById('messages')!.textContent!.includes('fresh-asst-5'));
+  // The last reply can appear before the view scrolls to the bottom.
+  await page.waitForFunction(() => {
+    const el = document.getElementById('messages')!;
+    return el.textContent!.includes('fresh-asst-5')
+      && el.scrollTop > 0 && el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
+  });
 
   await page.evaluate(() => {
     const container = document.getElementById('messages')!;
