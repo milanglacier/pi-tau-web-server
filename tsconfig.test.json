@@ -13,5 +13,6 @@
     "allowImportingTsExtensions": true,
     "allowJs": true
   },
-  "include": ["test/**/*.ts", "benchmark/**/*.ts", "src/pi-extension/**/*.ts", "scripts/**/*.ts", "src/public/highlight-vendor.d.ts"]
+  "include": ["test/**/*.ts", "benchmark/**/*.ts", "src/pi-extension/**/*.ts", "scripts/**/*.ts", "showcase/**/*.ts", "src/public/highlight-vendor.d.ts"],
+  "exclude": ["node_modules", "showcase/projects"]
 }

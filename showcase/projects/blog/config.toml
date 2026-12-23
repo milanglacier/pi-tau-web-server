@@ -1,0 +1,3 @@
+baseURL = "https://blog.example.com/"
+title = "Notes from the closet server"
+theme = "plain"

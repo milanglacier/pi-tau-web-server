@@ -1,0 +1,7 @@
+{
+  "name": "studio-web",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "vite", "build": "tsc -b && vite build", "test": "vitest run", "lint": "eslint src" },
+  "dependencies": { "@tanstack/react-query": "^5.80.0", "react": "^19.1.0", "react-dom": "^19.1.0" }
+}

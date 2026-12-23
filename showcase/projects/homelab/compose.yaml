@@ -1,0 +1,13 @@
+services:
+  photos:
+    image: ghcr.io/immich-app/immich-server:v2
+    volumes: ["/tank/photos:/data"]
+    restart: unless-stopped
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:2
+    volumes: ["/tank/documents:/usr/src/paperless/media"]
+    restart: unless-stopped
+  caddy:
+    image: caddy:2
+    ports: ["443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile"]

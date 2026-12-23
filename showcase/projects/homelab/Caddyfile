@@ -1,0 +1,7 @@
+photos.home.arpa {
+	reverse_proxy photos:2283
+}
+
+papers.home.arpa {
+	reverse_proxy paperless:8000
+}

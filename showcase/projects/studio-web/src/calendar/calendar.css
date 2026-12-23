@@ -1,0 +1,3 @@
+.calendar { display: grid; grid-template-columns: repeat(7, minmax(9rem, 1fr)); gap: 0.75rem; }
+.class-card { border: 1px solid var(--line); border-radius: 10px; padding: 0.75rem; }
+.class-card[data-full="true"] { opacity: 0.65; }

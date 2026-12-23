@@ -82,7 +82,8 @@
     "test": "npm run build && node --test test/*.test.ts",
     "test:e2e": "bash scripts/e2e.sh",
     "benchmark": "bash scripts/benchmark.sh",
-    "benchmark:render": "npm run build && node benchmark/render-cost.ts"
+    "benchmark:render": "npm run build && node benchmark/render-cost.ts",
+    "showcase": "npm run build && node showcase/start.ts"
   },
   "dependencies": {
     "ws": "^8.21.1"
